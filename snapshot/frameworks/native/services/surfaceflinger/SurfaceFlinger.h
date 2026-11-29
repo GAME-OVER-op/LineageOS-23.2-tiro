@@ -833,8 +833,15 @@ private:
     TransactionHandler::TransactionReadiness transactionReadyBufferCheck(
             const TransactionHandler::TransactionFlushState& flushState)
             REQUIRES(kMainThreadContext);
-    bool updateFrameGeneration(PhysicalDisplayId, nsecs_t present, nsecs_t period,
-                               bool displayMissedFrame) REQUIRES(kMainThreadContext);
+    void beginFrameGeneration(PhysicalDisplayId, nsecs_t present, nsecs_t period,
+                              bool displayMissedFrame) REQUIRES(kMainThreadContext);
+    bool updateFrameGeneration(PhysicalDisplayId) REQUIRES(kMainThreadContext);
+    bool deferFrameGenerationBuffer(const TransactionHandler::TransactionFlushState&)
+            REQUIRES(kMainThreadContext);
+    std::optional<ui::LayerStack> getFrameGenerationLayerStack(PhysicalDisplayId)
+            EXCLUDES(mStateLock);
+    bool isFrameGenerationLayerEligible(const frontend::LayerSnapshot&) const
+            REQUIRES(kMainThreadContext);
 
     uint32_t updateLayerCallbacksAndStats(const FrameTimelineInfo&, ResolvedComposerState&,
                                           int64_t desiredPresentTime, bool isAutoTimestamp,
@@ -1661,6 +1668,8 @@ private:
     frontend::LayerSnapshotBuilder mLayerSnapshotBuilder GUARDED_BY(kMainThreadContext);
     struct FrameGenerationSource {
         uint32_t sequence;
+        uint64_t currentFrame;
+        uint64_t currentBuffer;
         std::shared_ptr<renderengine::ExternalTexture> next;
         std::shared_ptr<BufferData> nextData;
         float fraction;
@@ -1670,7 +1679,22 @@ private:
         surfaceflinger::FrameGenerationCadence cadence;
         nsecs_t lastSeen = 0;
         nsecs_t retryAfter = 0;
+        uint64_t deferredFrame = 0;
+        uint32_t deferredProducer = 0;
+        nsecs_t deferredAt = 0;
+        nsecs_t sourceTimestamp = 0;
+        uint32_t producer = 0;
     };
+    struct FrameGenerationCommit {
+        FrameGenerationPolicy policy;
+        std::optional<ui::LayerStack> layerStack;
+        nsecs_t present = 0;
+        nsecs_t period = 0;
+        bool missed = false;
+    };
+    FrameGenerationCommit mFrameGenerationCommit GUARDED_BY(kMainThreadContext);
+    std::optional<FrameGenerationSource> getFrameGenerationCandidate(const QueuedTransactionState&)
+            REQUIRES(kMainThreadContext);
     std::unordered_map<uint32_t, FrameGenerationHistory> mFrameGenerationHistory
             GUARDED_BY(kMainThreadContext);
     std::optional<FrameGenerationSource> mFrameGenerationSource GUARDED_BY(kMainThreadContext);
@@ -1679,6 +1703,11 @@ private:
     std::atomic<uint64_t> mFrameGenerationVideoGpuSubmissions{0};
     std::atomic<uint64_t> mFrameGenerationPresentFences{0};
     std::atomic<uint64_t> mFrameGenerationFallbacks{0};
+    std::atomic<uint64_t> mFrameGenerationDeferred{0};
+    std::atomic<uint64_t> mFrameGenerationNoPair{0};
+    std::atomic<uint64_t> mFrameGenerationInvalidPair{0};
+    std::atomic<uint64_t> mFrameGenerationNoSlot{0};
+    std::atomic<uint64_t> mFrameGenerationNotReady{0};
     struct FrameGenerationPresentation {
         sp<Fence> fence;
         nsecs_t deadline;

@@ -15,6 +15,8 @@
  */
 package com.android.edge.bar.freeform.data
 
+import android.app.ActivityManager
+import android.app.ActivityOptions
 import android.app.ActivityTaskManager
 import android.app.IFreeformDisplayCallback
 import android.app.IFreeformOverlayManager
@@ -43,11 +45,6 @@ class FreeformRepositoryImpl(
     companion object {
         private const val TAG = "FreeformRepository"
         private const val MAX_TASKS = 100
-        private const val INVALID_TASK_ID = -1
-    }
-    
-    private val activityTaskManager: ActivityTaskManager by lazy {
-        context.getSystemService(Context.ACTIVITY_TASK_SERVICE) as ActivityTaskManager
     }
     
     private val displayManager: DisplayManager by lazy {
@@ -151,7 +148,7 @@ class FreeformRepositoryImpl(
         userId: Int
     ): Result<Unit> = withContext(Dispatchers.IO) {
         return@withContext try {
-            service?.launchAppOnDisplay(packageName, activityName, displayId, userId)
+            checkNotNull(service).launchAppOnDisplay(packageName, activityName, displayId, userId)
             Log.i(TAG, "Launched $packageName on display $displayId")
             Result.success(Unit)
         } catch (e: Exception) {
@@ -171,32 +168,35 @@ class FreeformRepositoryImpl(
         }
     }
 
-    override suspend fun findRunningTaskId(
-        packageName: String,
-        activityName: String
-    ): Int = withContext(Dispatchers.IO) {
-        try {
-            activityTaskManager.getTasks(MAX_TASKS)
-                .filter { task ->
-                    task.topActivity?.packageName == packageName ||
+    override suspend fun findTaskOnDisplay(
+        packageName: String, userId: Int, displayId: Int
+    ): Result<Int?> = withContext(Dispatchers.IO) {
+        runCatching {
+            ActivityTaskManager.getService().getTasks(MAX_TASKS, false, false, displayId)
+                .firstOrNull { task ->
+                    task.userId == userId && task.displayId == displayId && task.topActivity != null &&
+                        (task.topActivity?.packageName == packageName ||
                             task.baseActivity?.packageName == packageName ||
-                            task.baseIntent?.component?.packageName == packageName
-                }
-                // getTasks() is newest-first; take max taskId explicitly so a
-                // stale fullscreen copy can never win over the fresh one when
-                // returning from fullscreen. A stale task carries the old
-                // (scaled) density and makes the UI wrong until restart.
-                .maxByOrNull { it.taskId }
-                ?.taskId ?: INVALID_TASK_ID
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to find running task for $packageName/$activityName", e)
-            INVALID_TASK_ID
+                            task.baseIntent?.component?.packageName == packageName)
+                }?.taskId
+        }
+    }
+
+    override suspend fun openTaskFullscreen(
+        taskId: Int, options: ActivityOptions
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val atm = ActivityTaskManager.getService()
+            val result = atm.startActivityFromRecents(taskId, options.toBundle())
+            check(ActivityManager.isStartResultSuccessful(result)) {
+                "Unable to show existing task $taskId: $result"
+            }
         }
     }
 
     override suspend fun isTaskOnDisplay(taskId: Int, displayId: Int): Boolean = withContext(Dispatchers.IO) {
         try {
-            activityTaskManager.getTasks(MAX_TASKS).any { task ->
+            ActivityTaskManager.getService().getTasks(MAX_TASKS, false, false, displayId).any { task ->
                 task.taskId == taskId && task.displayId == displayId
             }
         } catch (e: Exception) {
@@ -249,7 +249,7 @@ class FreeformRepositoryImpl(
     
     override suspend fun releaseDisplay(appToken: android.os.IBinder): Result<Unit> = displayLifecycle.withLock {
         try {
-            withContext(Dispatchers.IO) { service?.releaseFreeform(appToken) }
+            withContext(Dispatchers.IO) { checkNotNull(service).releaseFreeform(appToken) }
             Log.d(TAG, "Display released successfully")
             Result.success(Unit)
         } catch (e: Exception) {

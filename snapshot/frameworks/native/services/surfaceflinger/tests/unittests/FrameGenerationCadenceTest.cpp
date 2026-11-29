@@ -54,5 +54,40 @@ TEST(FrameGenerationCadenceTest, DoesNotGenerateAtPanelRate) {
     EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, last + k120Hz, k120Hz, 0));
 }
 
+TEST(FrameGenerationCadenceTest, InsertsBeforeJustReadyOriginalWithoutBreakingCadence) {
+    constexpr int64_t last = 1'000'000'000;
+    auto cadence = stableCadence(k120Hz, 2, last);
+    // The original is first available on its own slot, not a slot earlier.
+    const auto due = last + 2 * k120Hz;
+    EXPECT_FALSE(cadence.canDeferForMidpoint(due - k120Hz, k120Hz, 120));
+    EXPECT_TRUE(cadence.canDeferForMidpoint(due, k120Hz, 120));
+    EXPECT_FALSE(cadence.canDeferForMidpoint(due, k120Hz, 60));
+    EXPECT_FALSE(cadence.canDeferForMidpoint(due + k120Hz, k120Hz, 120));
+    // SF samples the nominal slot even though the original is shown one vsync later.
+    cadence.observe(6, due, k120Hz);
+    EXPECT_TRUE(cadence.canDeferForMidpoint(due + 2 * k120Hz, k120Hz, 120));
+}
+
+TEST(FrameGenerationCadenceTest, DefersAtHalfRefreshOnly) {
+    constexpr int64_t last = 1'000'000'000;
+    const auto thirtyAt60 = stableCadence(k60Hz, 2, last);
+    EXPECT_TRUE(thirtyAt60.canDeferForMidpoint(last + 2 * k60Hz, k60Hz, 60));
+    EXPECT_FALSE(thirtyAt60.canDeferForMidpoint(last + 2 * k60Hz, k120Hz, 120));
+    const auto thirtyAt120 = stableCadence(k120Hz, 4, last);
+    EXPECT_FALSE(thirtyAt120.canDeferForMidpoint(last + 4 * k120Hz, k120Hz, 120));
+}
+
+TEST(FrameGenerationCadenceTest, AnchorsVideoTimestampsToOriginalVblank) {
+    constexpr int64_t last = 1'000'000'000;
+    constexpr int64_t pts = last - 6'000'000;
+    const auto cadence = stableCadence(k120Hz, 2, last);
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, pts + 2 * k120Hz, k120Hz, 120));
+    const auto projected = cadence.projectSourceTimestamp(pts, pts + 2 * k120Hz);
+    EXPECT_EQ(last + 2 * k120Hz, projected);
+    EXPECT_FLOAT_EQ(.5f, cadence.fraction(last + k120Hz, projected, k120Hz, 120));
+    EXPECT_EQ(0, cadence.projectSourceTimestamp(pts, pts - k120Hz));
+    EXPECT_EQ(0, cadence.projectSourceTimestamp(pts, pts + 500'000'000));
+}
+
 } // namespace
 } // namespace android::surfaceflinger

@@ -73,19 +73,8 @@ class FreeformTaskStackListener(
 
     private fun handleTaskRemoved(taskId: Int) {
         Log.d(TAG, "Task removed: $taskId")
-        try {
-            val tasks = activityTaskManager.getTasks(100)
-            val activePackages = tasks.mapNotNull { it.baseActivity?.packageName }.toSet()
-            
-            val trackedPackages = windowManager.getWindowPackages()
-            for (packageName in trackedPackages) {
-                if (packageName !in activePackages) {
-                    Log.i(TAG, "Closing freeform window for removed task: $packageName")
-                    windowManager.closeWindow(packageName)
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error handling task removal", e)
+        for (packageName in windowManager.getWindowPackages()) {
+            windowManager.getWindow(packageName)?.onHostedTaskRemoved(taskId)
         }
     }
 
@@ -111,7 +100,8 @@ class FreeformTaskStackListener(
         val window = windowManager.getWindow(packageName) ?: return
         val freeformDisplayId = window.stateManager.state.value.displayId
 
-        if (freeformDisplayId > Display.DEFAULT_DISPLAY && task.displayId == Display.DEFAULT_DISPLAY) {
+        if (freeformDisplayId > Display.DEFAULT_DISPLAY && task.displayId == Display.DEFAULT_DISPLAY &&
+            window.isHostedTask(task.taskId, task.userId)) {
             // The app was launched from the normal launcher (or otherwise moved to
             // the default display). Hand the overlay over with the same grow-and-fade
             // animation used by the in-overlay "open fullscreen" action instead of

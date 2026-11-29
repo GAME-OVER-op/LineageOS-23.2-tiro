@@ -18,8 +18,8 @@ package com.android.edge.bar.freeform.presentation
 import android.app.ActivityOptions
 import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -28,7 +28,9 @@ import com.android.edge.bar.freeform.*
 import com.android.edge.bar.freeform.data.*
 import com.android.edge.bar.freeform.domain.FreeformConstants
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.coroutines.resume
 
 class FreeformWindowViewModel(
     private val context: Context,
@@ -64,6 +66,10 @@ class FreeformWindowViewModel(
     val density: Float = displayMetrics.density
 
     private var surfaceView: SurfaceView? = null
+    var hostedTaskId = -1
+        private set
+    private var transferring = false
+    val fullscreenPreview = MutableStateFlow<Bitmap?>(null)
     private var appliedDisplayWidth = 0
     private var appliedDisplayHeight = 0
     private var appliedDisplayDensityDpi = 0
@@ -134,6 +140,7 @@ class FreeformWindowViewModel(
         view.isFocusableInTouchMode = true
 
         view.setOnTouchListener { v, event ->
+            if (transferring || displayReleaseStarted) return@setOnTouchListener true
             val currentState = stateManager.state.value
             val displayId = currentState.displayId
             if (displayId != Display.INVALID_DISPLAY && displayId > 0) {
@@ -350,6 +357,19 @@ class FreeformWindowViewModel(
                 stateManager.dispatch(WindowEvent.AppLaunchComplete)
             }
 
+            suspend fun awaitHostedTask(displayId: Int, expectedTask: Int? = null): Int? =
+                withTimeoutOrNull(FreeformConstants.DELAY_ATTACH_TIMEOUT_MS) {
+                    var found: Int? = null
+                    while (!attachFinished && !displayReleaseStarted) {
+                        found = if (expectedTask != null &&
+                            repository.isTaskOnDisplay(expectedTask, displayId)) expectedTask else
+                            repository.findTaskOnDisplay(packageName, userId, displayId).getOrNull()
+                        if (found != null) break
+                        delay(80)
+                    }
+                    found
+                }
+
             fun failAttach(message: String, throwable: Throwable? = null) {
                 if (attachFinished) return
                 attachFinished = true
@@ -371,12 +391,13 @@ class FreeformWindowViewModel(
                     userId = userId
                 ).onSuccess {
                     Log.i(TAG, "App launched: $packageName/$activityName on display $displayId")
-                    delay(FreeformConstants.DELAY_SURFACE_SETTLE_MS)
-                    val launchedTaskId = repository.findRunningTaskId(packageName, activityName)
-                    if (launchedTaskId == -1 || !repository.isTaskOnDisplay(launchedTaskId, displayId)) {
+                    val launchedTaskId = awaitHostedTask(displayId)
+                    if (attachFinished || displayReleaseStarted) return
+                    if (launchedTaskId == null) {
                         failAttach("App launch did not attach $packageName to display $displayId")
                         return
                     }
+                    hostedTaskId = launchedTaskId
                     finishAttach(displayId, onDisplayReady)
                 }.onFailure {
                     failAttach("Failed to launch app", it)
@@ -399,8 +420,10 @@ class FreeformWindowViewModel(
                             repository.moveRootTaskToDisplay(taskId, displayId)
                                 .onSuccess {
                                     Log.i(TAG, "Moved task $taskId to display $displayId")
-                                    delay(FreeformConstants.DELAY_SURFACE_SETTLE_MS)
-                                    if (repository.isTaskOnDisplay(taskId, displayId)) {
+                                    val attachedTaskId = awaitHostedTask(displayId, taskId)
+                                    if (attachFinished || displayReleaseStarted) return@launch
+                                    if (attachedTaskId != null) {
+                                        hostedTaskId = attachedTaskId
                                         // The task arrives from the default display carrying its
                                         // fullscreen density. Our cached applied* fields still
                                         // match the freshly created display, so a normal resize
@@ -489,29 +512,14 @@ class FreeformWindowViewModel(
         releaseVirtualDisplay()
 
         surfaceView = null  // SurfaceHolder owns and releases its surface.
+        fullscreenPreview.value = null
 
         scope.cancel()
         freeformWindowManager.removeListener(windowEventListener)
     }
 
-    /**
-     * Releases the virtual display exactly once. Both [destroy] and the
-     * fullscreen transition need this, and racing two releases (or releasing
-     * after a new window has already attached) left the moved task with a
-     * stale density. The caller that starts a fullscreen task must complete
-     * this before launching, so the Activity is never created while the
-     * scaled virtual display is still alive.
-     */
+    /** Hold the virtual display until the overlay is detached, even during handoff. */
     private var displayReleaseStarted = false
-
-    private suspend fun releaseVirtualDisplaySuspend() {
-        if (displayReleaseStarted) return
-        displayReleaseStarted = true
-        val token = (repository as? FreeformRepositoryImpl)?.getAppToken() ?: return
-        repository.releaseDisplay(token)
-            .onSuccess { Log.i(TAG, "Display released successfully") }
-            .onFailure { Log.e(TAG, "Failed to release display", it) }
-    }
 
     private fun releaseVirtualDisplay() {
         if (displayReleaseStarted) return
@@ -529,25 +537,64 @@ class FreeformWindowViewModel(
         freeformWindowManager.registerWindow(packageName, window)
     }
     
-    fun launchFullscreen(onComplete: () -> Unit) {
+    fun onHostedTaskRemoved(task: Int) {
+        if (task != hostedTaskId || transferring || displayReleaseStarted) return
         scope.launch {
-            try {
-                // Release the scaled virtual display BEFORE starting the fullscreen
-                // task. Previously the task was launched first and destroy() released
-                // the display asynchronously; the Activity was created while a
-                // scaled-density display still existed and inherited a wrong UI
-                // scale (too small / too large) that survived even a restart.
-                releaseVirtualDisplaySuspend()
+            // Some games replace their launcher/splash task while attaching the gameplay activity.
+            // Only close once the hosting display is confirmed empty; a query failure isn't death.
+            delay(500)
+            if (task != hostedTaskId || transferring || displayReleaseStarted) return@launch
+            val id = windowState.value.displayId
+            repository.findTaskOnDisplay(packageName, userId, id).onSuccess { replacement ->
+                if (replacement != null) hostedTaskId = replacement else onWindowDead?.invoke()
+            }.onFailure { Log.w(TAG, "Cannot verify removed task $task on display $id", it) }
+        }
+    }
 
-                val intent = Intent(Intent.ACTION_MAIN).apply {
-                    component = ComponentName(packageName, activityName)
-                    // A fresh task is required: CLEAR_TOP/SINGLE_TOP reuses the
-                    // freeform ActivityRecord, which keeps the virtual display's
-                    // scaled density (145/206) after the task is moved to the
-                    // default display, so the app UI stays too large. Reusing it
-                    // also makes ActivityStarter abort our launch options.
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+    private suspend fun captureFullscreenPreview(): Bitmap? = withTimeoutOrNull(160) {
+        val host = surfaceView ?: return@withTimeoutOrNull null
+        val rect = host.holder.surfaceFrame
+        if (!host.holder.surface.isValid || rect.width() <= 0 || rect.height() <= 0) {
+            return@withTimeoutOrNull null
+        }
+        val scale = minOf(1f, 960f / maxOf(rect.width(), rect.height()))
+        suspendCancellableCoroutine { continuation ->
+            val bitmap = Bitmap.createBitmap((rect.width() * scale).toInt().coerceAtLeast(1),
+                (rect.height() * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+            try {
+                // The freeform virtual display is non-secure; protected content isn't captured.
+                PixelCopy.request(host, bitmap, { result ->
+                    if (result == PixelCopy.SUCCESS && continuation.isActive) {
+                        continuation.resume(bitmap)
+                    } else {
+                        bitmap.recycle()
+                        if (continuation.isActive) continuation.resume(null)
+                    }
+                }, handler)
+            } catch (e: IllegalArgumentException) {
+                bitmap.recycle()
+                continuation.resume(null)
+            }
+        }
+    }
+
+    fun launchFullscreen(onComplete: (Boolean) -> Unit): Boolean {
+        if (!scope.isActive || displayReleaseStarted || hostedTaskId < 0 ||
+            windowState.value.displayId <= Display.DEFAULT_DISPLAY) {
+            return false
+        }
+        if (transferring) return true
+        transferring = true
+        scope.launch {
+            var success = false
+            try {
+                val displayId = windowState.value.displayId
+                val task = repository.findTaskOnDisplay(packageName, userId, displayId)
+                    .getOrThrow() ?: return@launch
+                hostedTaskId = task
+                if (windowState.value.mode != WindowMode.BUBBLE) {
+                    fullscreenPreview.value = captureFullscreenPreview()
+                    if (fullscreenPreview.value != null) delay(32)
                 }
                 // makeScaleUpAnimation already adds the source view's
                 // on-screen location; passing it again as startX/startY offsets
@@ -565,18 +612,28 @@ class FreeformWindowViewModel(
                     ActivityOptions.makeBasic()
                 }
                 options.setLaunchDisplayId(Display.DEFAULT_DISPLAY)
-                context.startActivity(intent, options.toBundle())
-                Log.i(TAG, "Launched $packageName/$activityName in fullscreen")
-
-                // Keep the overlay alive until the scale-up animation has
-                // finished. Closing it in finally made the window disappear
-                // first and the app pop in with no visible transition.
-                delay(450)
+                options.setLaunchWindowingMode(android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN)
+                repository.openTaskFullscreen(task, options).getOrThrow()
+                success = repository.isTaskOnDisplay(task, Display.DEFAULT_DISPLAY)
+                if (!success && repository.isTaskOnDisplay(task, displayId)) {
+                    // Some task organizers retain their current root despite launch options.
+                    // Move the same live task explicitly; never start another Activity here.
+                    repository.moveRootTaskToDisplay(task, Display.DEFAULT_DISPLAY).getOrThrow()
+                    success = repository.isTaskOnDisplay(task, Display.DEFAULT_DISPLAY)
+                }
+                Log.i(TAG, "Fullscreen handoff task=$task from=$displayId success=$success")
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to launch activity in fullscreen", e)
+                Log.e(TAG, "Failed to show existing task in fullscreen", e)
             } finally {
-                onComplete()
+                if (!success) {
+                    transferring = false
+                    fullscreenPreview.value = null
+                }
+                onComplete(success)
             }
         }
+        return true
     }
 }

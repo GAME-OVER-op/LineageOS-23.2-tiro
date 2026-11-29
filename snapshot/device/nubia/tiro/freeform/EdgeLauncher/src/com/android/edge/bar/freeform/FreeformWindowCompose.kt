@@ -48,6 +48,8 @@ class FreeformWindowCompose(
     }
 
     private var destroyed = false
+    private var fullscreenRequested = false
+    private val fullscreenResults = mutableListOf<(Boolean) -> Unit>()
 
     private val windowController = WindowController(context, packageName, targetDisplayId)
 
@@ -102,6 +104,7 @@ class FreeformWindowCompose(
         }
 
         MaterialTheme(colorScheme = colorScheme) {
+            val fullscreenPreview by viewModel.fullscreenPreview.collectAsState()
             FreeformWindowContent(
                 stateManager = viewModel.stateManager,
                 stateFlow = viewModel.windowState,
@@ -111,13 +114,10 @@ class FreeformWindowCompose(
                 onCloseAndKill = { closeWindow() },
                 onBack = { viewModel.onBackPress() },
                 onBringToFront = { bringToFront() },
-                onMaximizeFullscreen = { 
-                    viewModel.launchFullscreen { 
-                        destroy("Fullscreen launch finished")
-                    } 
-                },
+                onMaximizeFullscreen = { requestFullscreen() },
                 onUpdateWindowLayout = { x, y, w, h -> windowController.updateLayout(x.roundToInt(), y.roundToInt(), w, h) },
                 onSetupSurfaceView = viewModel::setupSurfaceView,
+                fullscreenPreview = fullscreenPreview,
                 surfaceCallback = this@FreeformWindowCompose,
                 inputInjector = viewModel.inputInjector
             )
@@ -137,6 +137,7 @@ class FreeformWindowCompose(
     }
 
     private fun closeWindow() {
+        if (fullscreenRequested) return
         destroy("User closed freeform window")
     }
 
@@ -167,11 +168,34 @@ class FreeformWindowCompose(
         }
     }
 
-    /** Smooth handoff when the app is launched from the normal launcher while its
-     * freeform window (or bubble) is still alive. Mirrors the in-overlay
-     * "open fullscreen" transition instead of closing the window abruptly. */
+    fun requestFullscreen(onResult: (Boolean) -> Unit = {}): Boolean {
+        if (destroyed) return false
+        fullscreenResults.add(onResult)
+        if (fullscreenRequested) return true
+        fullscreenRequested = true
+        val started = viewModel.launchFullscreen { success ->
+            fullscreenRequested = false
+            if (success) onLaunchedFromLauncher()
+            val results = fullscreenResults.toList()
+            fullscreenResults.clear()
+            results.forEach { it(success) }
+        }
+        if (!started) {
+            fullscreenRequested = false
+            fullscreenResults.clear()
+        }
+        return started
+    }
+
+    fun onHostedTaskRemoved(task: Int) {
+        if (!destroyed && !fullscreenRequested) viewModel.onHostedTaskRemoved(task)
+    }
+
+    fun isHostedTask(task: Int, user: Int): Boolean =
+        userId == user && viewModel.hostedTaskId == task
+
     fun onLaunchedFromLauncher() {
-        if (destroyed) return
+        if (destroyed || fullscreenRequested) return
         if (stateManager.state.value.mode == WindowMode.BUBBLE) {
             destroy("Launched from launcher while minimized")
             return

@@ -27,7 +27,10 @@ public:
     }
 
     float fraction(int64_t present, int64_t next, int64_t period, int maxFps) const {
-        if (mStable < 2 || period <= 0 || period != mPeriod || present <= mPresent) return 0.f;
+        if (mStable < 2 || period <= 0 || period != mPeriod || present <= mPresent ||
+            next <= present || next - mPresent > 85'000'000) {
+            return 0.f;
+        }
         const int64_t nextDelta = next - mPresent;
         if (std::abs(nextDelta - mDelta) > period / 2) return 0.f;
         const auto slots = (nextDelta + period / 2) / period;
@@ -50,6 +53,27 @@ public:
     }
 
     int64_t predictedNext() const { return mStable >= 2 ? mPresent + mDelta : 0; }
+
+    // A codec's requested time and the vblank at which the buffer is actually
+    // latched can differ by several milliseconds. Use the source interval but
+    // anchor it to the last original slot, never mix the two phases directly.
+    int64_t projectSourceTimestamp(int64_t previous, int64_t next) const {
+        if (mPresent <= 0 || previous <= 0 || next <= previous ||
+            next - previous > 85'000'000) {
+            return 0;
+        }
+        return mPresent + (next - previous);
+    }
+
+    // For a just-ready original (not a lookahead buffer), insert only at half
+    // refresh and defer that original by one vsync. Keep observing its nominal
+    // slot so the insertion itself doesn't reset the measured source cadence.
+    bool canDeferForMidpoint(int64_t present, int64_t period, int maxFps) const {
+        return period > 0 && period == mPeriod && mStable >= 2 &&
+                std::abs(mDelta - 2 * period) <= period / 3 &&
+                std::abs(present - predictedNext()) <= period / 3 &&
+                (maxFps == 0 || maxFps * period >= 980'000'000);
+    }
 
 private:
     uint64_t mFrame = 0;

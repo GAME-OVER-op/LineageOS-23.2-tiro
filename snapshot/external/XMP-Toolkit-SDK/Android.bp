@@ -1,0 +1,163 @@
+package {
+    default_applicable_licenses: ["external_xmp_toolkit_sdk_license"],
+}
+
+license {
+    name: "external_xmp_toolkit_sdk_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-BSD-3-Clause",
+    ],
+    license_text: [
+        "LICENSE",
+    ],
+}
+
+cc_library {
+    name: "zuid_md5",
+    host_supported: true,
+    vendor_available: true,
+    sdk_version: "current",
+    stl: "c++_shared",
+    target: {
+        linux: {
+            cflags: [
+                "-DUNIX_ENV=1",
+            ],
+        },
+        darwin: {
+            cflags: [
+                "-DMAC_ENV=1",
+            ],
+        },
+    },
+    srcs: ["third-party/zuid/interfaces/MD5.cpp"],
+    visibility: ["//visibility:private"],
+}
+
+cc_library {
+    name: "xmp_toolkit_sdk",
+    host_supported: true,
+    vendor_available: true,
+    sdk_version: "current",
+    stl: "c++_shared",
+    export_include_dirs: [
+        "public/include",
+    ],
+    local_include_dirs: [
+        "XMPFilesPlugins/api/source",
+    ],
+    cflags: [
+        "-D_FILE_OFFSET_BITS=64",
+        "-DkBigEndianHost=0",
+        "-DEnablePhotoHandlers=0",
+        "-DEnableDynamicMediaHandlers=0",
+        "-DEnableMiscHandlers=0",
+        "-fexceptions",
+        "-Wno-bitwise-instead-of-logical",
+        "-Wno-implicit-fallthrough",
+        // Temporary fix until this PR lands:
+        // https://github.com/adobe/XMP-Toolkit-SDK/pull/112
+        "-Wno-nontrivial-memcall",
+        "-Wno-null-conversion",
+        "-Wno-reorder-ctor",
+        "-Wno-user-defined-warnings",
+        "--include=warning_override_overrider.h",
+    ],
+
+    // TODO: XMPUtils.cpp doesn't compile cleanly with -Wformat on ILP32.
+    arch: {
+        arm: {
+            cflags: [
+                "-Wno-format",
+            ],
+        },
+        x86: {
+            cflags: [
+                "-Wno-format",
+            ],
+        },
+    },
+
+    rtti: true,
+    sanitize: {
+        all_undefined: true,
+        integer_overflow: true,
+    },
+    static: {
+        cflags: ["-DXMP_StaticBuild=1"],
+    },
+    whole_static_libs: [
+        "zuid_md5",
+    ],
+    shared_libs: [
+        "libexpat",
+    ],
+    srcs: [
+        "source/Host_IO-POSIX.cpp",
+        "source/IOUtils.cpp",
+        "source/PerfUtils.cpp",
+        "source/UnicodeConversions.cpp",
+        "source/XIO.cpp",
+        "source/XML_Node.cpp",
+        "source/XMPFiles_IO.cpp",
+        "source/XMP_LibUtils.cpp",
+        "source/XMP_ProgressTracker.cpp",
+        "XMPCore/source/ExpatAdapter.cpp",
+        "XMPCore/source/ParseRDF.cpp",
+        "XMPCore/source/WXMPIterator.cpp",
+        "XMPCore/source/WXMPMeta.cpp",
+        "XMPCore/source/WXMPUtils.cpp",
+        "XMPCore/source/XMPCore_Impl.cpp",
+        "XMPCore/source/XMPIterator.cpp",
+        "XMPCore/source/XMPMeta-GetSet.cpp",
+        "XMPCore/source/XMPMeta-Parse.cpp",
+        "XMPCore/source/XMPMeta-Serialize.cpp",
+        "XMPCore/source/XMPMeta.cpp",
+        "XMPCore/source/XMPUtils-FileInfo.cpp",
+        "XMPCore/source/XMPUtils.cpp",
+
+        "XMPFiles/source/FileHandlers/Basic_Handler.cpp",
+        "XMPFiles/source/FileHandlers/Scanner_Handler.cpp",
+        "XMPFiles/source/FileHandlers/Trivial_Handler.cpp",
+        "XMPFiles/source/FormatSupport/ID3_Support.cpp",
+        "XMPFiles/source/FormatSupport/ISOBaseMedia_Support.cpp",
+        "XMPFiles/source/FormatSupport/Reconcile_Impl.cpp",
+        "XMPFiles/source/FormatSupport/XMPScanner.cpp",
+        "XMPFiles/source/HandlerRegistry.cpp",
+        "XMPFiles/source/NativeMetadataSupport/IMetadata.cpp",
+        "XMPFiles/source/NativeMetadataSupport/IReconcile.cpp",
+        "XMPFiles/source/NativeMetadataSupport/MetadataSet.cpp",
+        "XMPFiles/source/PluginHandler/FileHandlerInstance.cpp",
+        "XMPFiles/source/PluginHandler/HostAPIImpl.cpp",
+        "XMPFiles/source/PluginHandler/Module.cpp",
+        "XMPFiles/source/PluginHandler/OS_Utils_Linux.cpp",
+        "XMPFiles/source/PluginHandler/PluginManager.cpp",
+        "XMPFiles/source/PluginHandler/XMPAtoms.cpp",
+        "XMPFiles/source/WXMPFiles.cpp",
+        "XMPFiles/source/XMPFiles.cpp",
+        "XMPFiles/source/XMPFiles_Impl.cpp",
+        "XMPFilesPlugins/PluginTemplate/source/Template_Handler.cpp",
+        "XMPFilesPlugins/api/source/HostAPIAccess.cpp",
+        "XMPFilesPlugins/api/source/PluginAPIImpl.cpp",
+        "XMPFilesPlugins/api/source/PluginBase.cpp",
+        "XMPFilesPlugins/api/source/PluginRegistry.cpp",
+        "XMPFilesPlugins/api/source/PluginUtils.cpp",
+    ],
+    target: {
+        linux: {
+            cflags: [
+                "-DUNIX_ENV=1",
+            ],
+        },
+        darwin: {
+            cflags: [
+                "-DMAC_ENV=1",
+            ],
+        },
+    },
+    visibility: [
+        ":__subpackages__",
+        "//external/dng_sdk:__subpackages__",
+    ],
+}

@@ -21,6 +21,7 @@ import static com.android.settings.display.FrameGenerationStore.APP_AUTO;
 import static com.android.settings.display.FrameGenerationStore.APP_DEFAULT;
 import static com.android.settings.display.FrameGenerationStore.APP_OFF;
 import static com.android.settings.display.FrameGenerationStore.APP_VIDEO_ONLY;
+import static com.android.settings.display.FrameGenerationStore.DEFAULT_MODE;
 
 import android.app.Dialog;
 import android.app.settings.SettingsEnums;
@@ -105,6 +106,7 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
         screen.setTitle(R.string.frame_generation_apps_title);
         setPreferenceScreen(screen);
         mEmptyRow = new Preference(getPrefContext());
+        mEmptyRow.setOrder(Integer.MAX_VALUE);
         mEmptyRow.setSelectable(false);
         mEmptyRow.setTitle(mEmptyMessage);
         screen.addPreference(mEmptyRow);
@@ -116,8 +118,8 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
     @Override
     public void onViewCreated(@NonNull View view, Bundle savedInstanceState) {
         super.onViewCreated(view, savedInstanceState);
-        final SearchView search = (SearchView) setPinnedHeaderView(
-                R.layout.frame_generation_app_search);
+        final View searchHeader = setPinnedHeaderView(R.layout.frame_generation_app_search);
+        final SearchView search = searchHeader.requireViewById(R.id.frame_generation_app_search);
         search.setQuery(mQuery, false);
         search.clearFocus();
         search.setOnQueryTextListener(new SearchView.OnQueryTextListener() {
@@ -152,7 +154,7 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
         }
         requireActivity().setTitle(R.string.frame_generation_apps_title);
         mStarted = true;
-        mStore.registerObserver(mObserver, APPS);
+        mStore.registerObserver(mObserver, APPS, DEFAULT_MODE);
         mPackageMonitor.register(context, context.getUser(), mHandler);
         reloadApps();
     }
@@ -258,11 +260,24 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
 
     private void refreshAppModes() {
         final JSONObject appModes = mStore.getAppModes();
+        final boolean autoAll = mStore.getInt(DEFAULT_MODE, 0) == 1;
+        int index = 0;
+        final int appCount = mAppRows.size();
         for (Map.Entry<String, Preference> app : mAppRows.entrySet()) {
             final String packageName = app.getKey();
             final int mode = FrameGenerationStore.getAppMode(appModes, packageName);
-            app.getValue().setSummary(getString(R.string.frame_generation_app_summary,
-                    packageName, getString(modeLabel(mode))));
+            final Preference row = app.getValue();
+            // The backing map is already sorted by localized label. Active overrides first,
+            // then explicit exclusions, then inherited/default policy; search keeps this order.
+            final int group = mode == APP_AUTO || mode == APP_VIDEO_ONLY ? 0
+                    : mode == APP_OFF ? 1 : 2;
+            row.setOrder(group * appCount + index++);
+            final String modeSummary = mode == APP_DEFAULT
+                    ? getString(R.string.frame_generation_app_inherits,
+                            getString(modeLabel(autoAll ? APP_AUTO : APP_OFF)))
+                    : getString(modeLabel(mode));
+            row.setSummary(getString(R.string.frame_generation_app_summary,
+                    packageName, modeSummary));
         }
     }
 

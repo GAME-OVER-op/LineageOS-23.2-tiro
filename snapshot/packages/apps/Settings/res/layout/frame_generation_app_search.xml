@@ -13,8 +13,25 @@
      See the License for the specific language governing permissions and
      limitations under the License.
 -->
-<android.widget.SearchView xmlns:android="http://schemas.android.com/apk/res/android"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:iconifiedByDefault="false"
-    android:queryHint="@string/frame_generation_search_apps"/>
+    android:paddingHorizontal="16dp"
+    android:paddingTop="8dp"
+    android:paddingBottom="12dp">
+
+    <com.google.android.material.card.MaterialCardView
+        style="@style/SearchBarStyle_v2"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+
+        <android.widget.SearchView
+            android:id="@+id/frame_generation_app_search"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="56dp"
+            android:iconifiedByDefault="false"
+            android:queryBackground="@android:color/transparent"
+            android:queryHint="@string/frame_generation_search_apps" />
+    </com.google.android.material.card.MaterialCardView>
+</FrameLayout>

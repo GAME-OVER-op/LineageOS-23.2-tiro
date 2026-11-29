@@ -2688,7 +2688,12 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
 
         size_t addedLayers = update.newLayers.size();
         mLayerLifecycleManager.addLayers(std::move(update.newLayers));
-        update.transactions = mTransactionHandler.flushTransactions();
+        update.transactions = mFrameGenerationCommit.layerStack && !mFrameGenerationCommit.missed
+                ? mTransactionHandler.flushTransactions([this](const auto& state) {
+                      ftl::FakeGuard guard(kMainThreadContext);
+                      return deferFrameGenerationBuffer(state);
+                  })
+                : mTransactionHandler.flushTransactions();
         ftl::Flags<adpf::Workload> committedWorkload;
         for (auto& transaction : update.transactions) {
             committedWorkload |= transaction.workloadHint;
@@ -2853,8 +2858,24 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
     return mustComposite;
 }
 
-bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id, nsecs_t present, nsecs_t period,
-                                           bool displayMissedFrame) {
+std::optional<ui::LayerStack> SurfaceFlinger::getFrameGenerationLayerStack(PhysicalDisplayId id) {
+    Mutex::Autolock lock(mStateLock);
+    const auto display = getFrontInternalDisplayLocked();
+    if (!display || asPhysicalDisplayId(display->getDisplayIdVariant()) != id ||
+        display->getPowerMode() != hal::PowerMode::ON) {
+        return std::nullopt;
+    }
+    const auto stack = display->getLayerStack();
+    if (findDisplay([&](const DisplayDevice& other) {
+            return other.getId() != display->getId() && other.getLayerStack() == stack;
+        })) {
+        return std::nullopt;
+    }
+    return stack;
+}
+
+void SurfaceFlinger::beginFrameGeneration(PhysicalDisplayId id, nsecs_t present, nsecs_t period,
+                                          bool displayMissedFrame) {
     std::erase_if(mFrameGenerationPresentations, [&](const auto& entry) {
         if (entry.fence->getStatus() == Fence::Status::Signaled) {
             ++mFrameGenerationPresentFences;
@@ -2864,48 +2885,139 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id, nsecs_t present
         return present >= entry.deadline;
     });
     mFrameGenerationSource.reset();
+    mFrameGenerationCommit = {.policy = frameGenerationPolicy(),
+                              .layerStack = std::nullopt,
+                              .present = present,
+                              .period = period,
+                              .missed = displayMissedFrame};
+    if (mFrameGenerationCommit.policy.enabled && period >= 6'000'000 && period <= 21'000'000) {
+        mFrameGenerationCommit.layerStack = getFrameGenerationLayerStack(id);
+    }
+}
+
+bool SurfaceFlinger::isFrameGenerationLayerEligible(const frontend::LayerSnapshot& layer) const {
+    const auto& commit = mFrameGenerationCommit;
+    return commit.layerStack && layer.isVisible && !layer.path.isClone() &&
+            layer.outputFilter.layerStack == *commit.layerStack && layer.externalTexture &&
+            layer.alpha == 1.f && !layer.autoRefresh && !layer.isSecure && !layer.sidebandStream &&
+            !layer.hasProtectedContent && !layer.isFrontBuffered() && !isHdrLayer(layer) &&
+            commit.policy.modeForUid(static_cast<uid_t>(layer.uid.val())) >
+                    FrameGenerationPolicy::kModeNotSelected &&
+            layer.externalTexture->getWidth() >= 320 && layer.externalTexture->getHeight() >= 240 &&
+            (layer.externalTexture->getUsage() & GraphicBuffer::USAGE_HW_TEXTURE);
+}
+
+std::optional<SurfaceFlinger::FrameGenerationSource> SurfaceFlinger::getFrameGenerationCandidate(
+        const QueuedTransactionState& txn) {
+    // Never read ahead of synchronized or multi-layer changes, or across a producer switch.
+    if (txn.states.size() != 1 || !txn.displays.empty() || !txn.transactionBarriers.empty()) {
+        return std::nullopt;
+    }
+    const auto& next = txn.states.front();
+    const auto& state = next.state;
+    if (!state.hasBufferChanges() || !state.bufferData || !next.externalTexture) {
+        return std::nullopt;
+    }
+    const auto history = mFrameGenerationHistory.find(next.layerId);
+    if (history == mFrameGenerationHistory.end() ||
+        mFrameGenerationCommit.present < history->second.retryAfter) {
+        return std::nullopt;
+    }
+    const auto* snapshot = mLayerSnapshotBuilder.getSnapshot(next.layerId);
+    const auto* requested = mLayerLifecycleManager.getLayerFromId(next.layerId);
+    const auto legacy = mLegacyLayers.find(next.layerId);
+    if (!snapshot || !requested || legacy == mLegacyLayers.end() ||
+        !isFrameGenerationLayerEligible(*snapshot)) {
+        return std::nullopt;
+    }
+    const auto& data = state.bufferData;
+    const bool video = data->flags.test(BufferData::BufferDataChange::frameGenerationVideo);
+    const auto mode = mFrameGenerationCommit.policy.modeForUid(static_cast<uid_t>(snapshot->uid.val()));
+    const auto& prev = snapshot->externalTexture;
+    const auto& incoming = next.externalTexture;
+    const auto usage = incoming->getUsage();
+    const auto& bufferInfo = legacy->second->mBufferInfo;
+    if ((!video && mode != FrameGenerationPolicy::kModeAuto) ||
+        !requested->isSimpleBufferUpdate(state) ||
+        !bufferInfo.mBuffer || bufferInfo.mFrameNumber != snapshot->frameNumber ||
+        bufferInfo.mBuffer->getId() != prev->getId() ||
+        (usage & (static_cast<uint64_t>(GRALLOC_USAGE_PROTECTED) |
+                  AHARDWAREBUFFER_USAGE_FRONT_BUFFER)) ||
+        !(usage & GraphicBuffer::USAGE_HW_TEXTURE) || incoming->getId() == prev->getId() ||
+        incoming->getWidth() != prev->getWidth() || incoming->getHeight() != prev->getHeight() ||
+        incoming->getPixelFormat() != prev->getPixelFormat() ||
+        data->producerId != legacy->second->getDrawingState().producerId ||
+        data->frameNumber != snapshot->frameNumber + 1 ||
+        (data->hasBarrier && data->barrierFrameNumber > snapshot->frameNumber)) {
+        ++mFrameGenerationInvalidPair;
+        return std::nullopt;
+    }
+    const auto ready = [](const sp<Fence>& fence) {
+        return !fence || !fence->isValid() || fence->getStatus() == Fence::Status::Signaled;
+    };
+    if (!ready(data->acquireFence) || !ready(snapshot->acquireFence)) {
+        ++mFrameGenerationNotReady;
+        return std::nullopt;
+    }
+    return FrameGenerationSource{next.layerId, snapshot->frameNumber, prev->getId(), incoming,
+                                 data, 0.f, video};
+}
+
+bool SurfaceFlinger::deferFrameGenerationBuffer(const TransactionHandler::TransactionFlushState& state) {
+    const auto& txn = *state.transaction;
+    if (mFrameGenerationSource) {
+        // Barrier resolution can revisit this queue head in the same flush.
+        return txn.states.size() == 1 &&
+                mFrameGenerationSource->nextData == txn.states.front().state.bufferData;
+    }
+    if (txn.states.size() != 1 ||
+        state.bufferLayersReadyToPresent.contains(txn.states.front().state.surface.get())) {
+        return false;
+    }
+    auto candidate = getFrameGenerationCandidate(txn);
+    if (!candidate) return false;
+    auto& history = mFrameGenerationHistory.at(candidate->sequence);
+    const auto& commit = mFrameGenerationCommit;
+    if (history.deferredFrame == candidate->nextData->frameNumber &&
+        history.deferredProducer == candidate->nextData->producerId) {
+        return false; // Never hold the same original twice, even if a vblank was missed.
+    }
+    // Reject a seek/old video PTS but allow the decoder's timestamp phase to
+    // differ from SF's expected vblank. The normal eligibility check already
+    // confirmed that this transaction may be presented now.
+    const auto projected = !txn.isAutoTimestamp && candidate->video
+            ? history.cadence.projectSourceTimestamp(history.sourceTimestamp,
+                                                     txn.desiredPresentTime)
+            : commit.present;
+    if ((!txn.isAutoTimestamp && (txn.desiredPresentTime < commit.present - commit.period ||
+                                  txn.desiredPresentTime > commit.present + commit.period)) ||
+        std::abs(projected - commit.present) > commit.period / 2 ||
+        !history.cadence.canDeferForMidpoint(commit.present, commit.period, commit.policy.maxFps)) {
+        ++mFrameGenerationNoSlot;
+        return false;
+    }
+    history.deferredFrame = candidate->nextData->frameNumber;
+    history.deferredProducer = candidate->nextData->producerId;
+    history.deferredAt = commit.present;
+    candidate->fraction = .5f;
+    mFrameGenerationSource = std::move(candidate);
+    ++mFrameGenerationDeferred;
+    return true;
+}
+
+bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
     const bool restore = std::exchange(mFrameGenerationNeedsRestore, false);
     if (restore) mGeometryDirty = true;
-
-    const auto policy = frameGenerationPolicy();
-    if (!policy.enabled || period < 6'000'000 || period > 21'000'000) {
+    const auto& commit = mFrameGenerationCommit;
+    const auto [present, period] = std::pair{commit.present, commit.period};
+    if (!commit.layerStack || getFrameGenerationLayerStack(id) != commit.layerStack) {
+        mFrameGenerationSource.reset();
         mFrameGenerationHistory.clear();
         return restore;
     }
-
-    ui::LayerStack layerStack;
-    {
-        Mutex::Autolock lock(mStateLock);
-        const auto display = getFrontInternalDisplayLocked();
-        if (!display || asPhysicalDisplayId(display->getDisplayIdVariant()) != id ||
-            display->getPowerMode() != hal::PowerMode::ON) {
-            mFrameGenerationHistory.clear();
-            return restore;
-        }
-        layerStack = display->getLayerStack();
-        if (findDisplay([&](const DisplayDevice& other) {
-                return other.getId() != display->getId() && other.getLayerStack() == layerStack;
-            })) {
-            mFrameGenerationHistory.clear();
-            return restore;
-        }
-    }
-
-    const auto eligible = [&](const frontend::LayerSnapshot& layer) {
-        return layer.isVisible && !layer.path.isClone() &&
-                layer.outputFilter.layerStack == layerStack && layer.externalTexture &&
-                layer.alpha == 1.f && !layer.autoRefresh &&
-                !layer.isSecure && !layer.sidebandStream && !layer.hasProtectedContent &&
-                !layer.isFrontBuffered() && !isHdrLayer(layer) &&
-                policy.modeForUid(static_cast<uid_t>(layer.uid.val())) >
-                        FrameGenerationPolicy::kModeNotSelected &&
-                layer.externalTexture->getWidth() >= 320 &&
-                layer.externalTexture->getHeight() >= 240 &&
-                (layer.externalTexture->getUsage() & GraphicBuffer::USAGE_HW_TEXTURE);
-    };
     mLayerSnapshotBuilder.forEachVisibleSnapshot([&](const frontend::LayerSnapshot& snapshot) {
         ftl::FakeGuard guard(kMainThreadContext);
-        if (!eligible(snapshot)) return;
+        if (!isFrameGenerationLayerEligible(snapshot)) return;
         const auto sequence = static_cast<uint32_t>(snapshot.sequence);
         const auto it = mLegacyLayers.find(sequence);
         if (it == mLegacyLayers.end()) return;
@@ -2915,76 +3027,69 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id, nsecs_t present
             return;
         }
         auto& history = mFrameGenerationHistory[sequence];
-        history.cadence.observe(snapshot.frameNumber, present, period);
+        const auto producer = it->second->getDrawingState().producerId;
+        if (history.producer != producer) {
+            history = {};
+            history.producer = producer;
+        }
+        const bool deferred = snapshot.frameNumber == history.deferredFrame &&
+                producer == history.deferredProducer && history.deferredAt > 0 &&
+                std::abs(present - history.deferredAt - period) <= period / 3;
+        history.cadence.observe(snapshot.frameNumber, deferred ? history.deferredAt : present,
+                                period);
+        history.sourceTimestamp = buffer.mDesiredPresentTime;
         history.lastSeen = present;
     });
     std::erase_if(mFrameGenerationHistory,
                   [present](const auto& entry) { return entry.second.lastSeen != present; });
-    if (displayMissedFrame || mFrameGenerationHistory.empty()) return restore;
+    if (mFrameGenerationSource) {
+        const auto& source = *mFrameGenerationSource;
+        const auto* snapshot = mLayerSnapshotBuilder.getSnapshot(source.sequence);
+        if (snapshot && isFrameGenerationLayerEligible(*snapshot) &&
+            snapshot->frameNumber == source.currentFrame &&
+            snapshot->externalTexture->getId() == source.currentBuffer) {
+            mGeometryDirty = true;
+            return true;
+        }
+        mFrameGenerationSource.reset();
+    }
+    if (commit.missed || mFrameGenerationHistory.empty()) return restore;
 
     int64_t maxPriority = 0;
     mTransactionHandler.forEachPendingQueueHead([&](QueuedTransactionState& txn) {
         ftl::FakeGuard guard(kMainThreadContext);
-        // Don't pre-read synchronized or multi-layer transactions: the buffer may not
-        // be visually valid until other content in the transaction is also applied.
-        if (txn.states.size() != 1 || !txn.displays.empty() || !txn.transactionBarriers.empty()) {
-            return;
-        }
-        const auto& next = txn.states.front();
-        const auto& state = next.state;
-        const auto& data = state.bufferData;
-        const auto history = mFrameGenerationHistory.find(next.layerId);
-        if (history == mFrameGenerationHistory.end() || present < history->second.retryAfter ||
-            !state.hasBufferChanges() || !data || !next.externalTexture) {
-            return;
-        }
-        const auto* snapshot = mLayerSnapshotBuilder.getSnapshot(next.layerId);
-        const auto* requested = mLayerLifecycleManager.getLayerFromId(next.layerId);
-        if (!snapshot || !requested || !requested->isSimpleBufferUpdate(state)) return;
-        const auto& legacy = mLegacyLayers.at(next.layerId);
-        const bool video = data->flags.test(BufferData::BufferDataChange::frameGenerationVideo);
-        if (!video && policy.modeForUid(static_cast<uid_t>(snapshot->uid.val())) !=
-                              FrameGenerationPolicy::kModeAuto) {
-            return;
-        }
-
-        const auto& prev = snapshot->externalTexture;
-        const auto& incoming = next.externalTexture;
-        const auto usage = incoming->getUsage();
-        const bool protectedOrFront =
-                (usage & (static_cast<uint64_t>(GRALLOC_USAGE_PROTECTED) |
-                          AHARDWAREBUFFER_USAGE_FRONT_BUFFER)) != 0;
-        if (protectedOrFront || !(usage & GraphicBuffer::USAGE_HW_TEXTURE) ||
-            incoming->getId() == prev->getId() || incoming->getWidth() != prev->getWidth() ||
-            incoming->getHeight() != prev->getHeight() ||
-            incoming->getPixelFormat() != prev->getPixelFormat() ||
-            data->producerId != legacy->getDrawingState().producerId ||
-            data->frameNumber <= snapshot->frameNumber ||
-            (data->hasBarrier && data->barrierFrameNumber > snapshot->frameNumber)) {
-            return;
-        }
-        const auto ready = [](const sp<Fence>& fence) {
-            return !fence || !fence->isValid() || fence->getStatus() == Fence::Status::Signaled;
-        };
-        if (!ready(data->acquireFence) || !ready(snapshot->acquireFence)) return;
+        auto candidate = getFrameGenerationCandidate(txn);
+        if (!candidate) return;
+        const auto& history = mFrameGenerationHistory.at(candidate->sequence);
+        if (history.deferredFrame == candidate->nextData->frameNumber &&
+            history.deferredProducer == candidate->nextData->producerId) return;
 
         nsecs_t nextPresent = txn.desiredPresentTime;
         if (txn.isAutoTimestamp) {
             const auto prediction = mFrameTimeline->getTokenManager()->getPredictionsForToken(
                     txn.frameTimelineInfo.vsyncId);
-            nextPresent = prediction ? prediction->presentTime : history->second.cadence.predictedNext();
+            nextPresent = prediction ? prediction->presentTime : history.cadence.predictedNext();
+        } else if (candidate->video) {
+            nextPresent = history.cadence.projectSourceTimestamp(history.sourceTimestamp,
+                                                                 txn.desiredPresentTime);
         }
-        const float fraction = history->second.cadence.fraction(present, nextPresent, period,
-                                                                policy.maxFps);
-        if (fraction <= 0.f) return;
-        const int64_t area = static_cast<int64_t>(incoming->getWidth()) * incoming->getHeight();
-        const int64_t priority = area + (video ? (1LL << 32) : 0);
+        candidate->fraction = history.cadence.fraction(present, nextPresent, period,
+                                                        commit.policy.maxFps);
+        if (candidate->fraction <= 0.f) {
+            ++mFrameGenerationNoSlot;
+            return;
+        }
+        const int64_t area = static_cast<int64_t>(candidate->next->getWidth()) *
+                candidate->next->getHeight();
+        const int64_t priority = area + (candidate->video ? (1LL << 32) : 0);
         if (priority <= maxPriority) return;
         maxPriority = priority;
-        mFrameGenerationSource = FrameGenerationSource{next.layerId, incoming, data, fraction,
-                                                       video};
+        mFrameGenerationSource = std::move(candidate);
     });
-    if (!mFrameGenerationSource) return restore;
+    if (!mFrameGenerationSource) {
+        ++mFrameGenerationNoPair;
+        return restore;
+    }
     mGeometryDirty = true;
     return true;
 }
@@ -3096,12 +3201,12 @@ bool SurfaceFlinger::commit(PhysicalDisplayId pacesetterId,
 
         const bool flushTransactions = clearTransactionFlags(eTransactionFlushNeeded);
         bool transactionsAreEmpty = false;
+        beginFrameGeneration(pacesetterId, pacesetterFrameTarget.expectedPresentTime().ns(),
+                             vsyncPeriod.ns(), pacesetterFrameTarget.didMissFrame());
         mustComposite |= updateLayerSnapshots(vsyncId, pacesetterFrameTarget.frameBeginTime().ns(),
                                               pacesetterFrameTarget.expectedPresentTime().ns(),
                                               flushTransactions, transactionsAreEmpty);
-        mustComposite |= updateFrameGeneration(pacesetterId,
-                                               pacesetterFrameTarget.expectedPresentTime().ns(),
-                                               vsyncPeriod.ns(), pacesetterFrameTarget.didMissFrame());
+        mustComposite |= updateFrameGeneration(pacesetterId);
 
         // Tell VsyncTracker that we are going to present this frame before scheduling
         // setTransactionFlags which will schedule another SF frame. This was if the tracker
@@ -5369,6 +5474,23 @@ TransactionHandler::TransactionReadiness SurfaceFlinger::transactionReadyTimelin
     }
 
     const auto vsyncId = VsyncId{transaction.frameTimelineInfo.vsyncId};
+    if (transaction.states.size() == 1) {
+        const auto& state = transaction.states.front();
+        const auto history = mFrameGenerationHistory.find(state.layerId);
+        if (state.state.bufferData && history != mFrameGenerationHistory.end()) {
+            const auto& pair = history->second;
+            const auto elapsed = expectedPresentTime.ns() - pair.deferredAt;
+            if (pair.deferredAt > 0 && elapsed > 0 &&
+                elapsed <= mFrameGenerationCommit.period * 4 / 3 &&
+                state.state.bufferData->frameNumber == pair.deferredFrame &&
+                state.state.bufferData->producerId == pair.deferredProducer) {
+                // This original already passed timeline checks in the preceding slot. Don't
+                // throttle it again against a 30/60 FPS app vote on the intervening vblank.
+                // The normal buffer fences, backpressure and barriers still run after this.
+                return TransactionReadiness::Ready;
+            }
+        }
+    }
 
     // Transactions with VsyncId are already throttled by the vsyncId (i.e. Choreographer issued
     // the vsyncId according to the frame rate override cadence) so we shouldn't throttle again
@@ -7053,6 +7175,11 @@ void SurfaceFlinger::dumpAll(const DumpArgs& args, const std::string& compositio
                   frameGeneration.enabled, frameGeneration.autoAll, frameGeneration.maxFps,
                   mFrameGenerationGpuSubmissions.load(), mFrameGenerationVideoGpuSubmissions.load(),
                   mFrameGenerationPresentFences.load(), mFrameGenerationFallbacks.load());
+    StringAppendF(&result, "Frame generation selection: deferred=%" PRIu64
+                          " noPair=%" PRIu64 " incompatible=%" PRIu64 " noSlot=%" PRIu64
+                          " fenceNotReady=%" PRIu64 "\n", mFrameGenerationDeferred.load(),
+                  mFrameGenerationNoPair.load(), mFrameGenerationInvalidPair.load(),
+                  mFrameGenerationNoSlot.load(), mFrameGenerationNotReady.load());
     const bool colorize = !args.empty() && args[0] == String16("--color");
     Colorizer colorizer(colorize);
 

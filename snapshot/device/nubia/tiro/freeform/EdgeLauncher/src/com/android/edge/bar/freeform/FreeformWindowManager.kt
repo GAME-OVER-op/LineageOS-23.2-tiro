@@ -16,6 +16,7 @@
 package com.android.edge.bar.freeform
 
 import android.content.Context
+import android.provider.Settings
 import android.util.Log
 import com.android.internal.R as InternalR
 import com.android.edge.bar.freeform.presentation.WindowMode
@@ -29,6 +30,7 @@ class FreeformWindowManager private constructor(private val context: Context) {
 
     companion object {
         private const val TAG = "FreeformWindowManager"
+        private const val ACTIVE_PACKAGES = "nubia_freeform_active_packages"
         
         @Volatile
         private var instance: FreeformWindowManager? = null
@@ -58,6 +60,7 @@ class FreeformWindowManager private constructor(private val context: Context) {
 
     fun registerWindow(packageName: String, window: FreeformWindowCompose) {
         windows[packageName] = window
+        publishActivePackages()
         Log.d(TAG, "Registered window for $packageName. Total windows: ${windows.size}")
         
         listeners.forEach { it.onWindowAdded(packageName, window) }
@@ -66,12 +69,21 @@ class FreeformWindowManager private constructor(private val context: Context) {
     fun unregisterWindow(packageName: String, window: FreeformWindowCompose) {
         // An old closing animation may finish after a replacement was registered.
         if (!windows.remove(packageName, window)) return
+        publishActivePackages()
         if (focusedWindow == window) {
             focusedWindow = null
         }
         releaseBubbleSlot(packageName)
         Log.d(TAG, "Unregistered window for $packageName. Remaining windows: ${windows.size}")
         listeners.forEach { listener -> listener.onWindowRemoved(packageName) }
+    }
+
+    fun publishActivePackages() {
+        // Launcher3 uses this as a fast hint, not as authority to move a task.
+        runCatching {
+            Settings.Secure.putString(context.contentResolver, ACTIVE_PACKAGES,
+                windows.keys.toList().sorted().joinToString(","))
+        }.onFailure { Log.w(TAG, "Unable to publish active freeform windows", it) }
     }
 
     fun getWindow(packageName: String): FreeformWindowCompose? {

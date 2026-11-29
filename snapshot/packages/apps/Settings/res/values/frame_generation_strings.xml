@@ -37,6 +37,7 @@
     <string name="frame_generation_app_video_only">Video only</string>
     <!-- Summary for an app. %1$s is the package name, %2$s is the selected mode. -->
     <string name="frame_generation_app_summary">%1$s · %2$s</string>
+    <string name="frame_generation_app_inherits">Default (%1$s)</string>
 
     <string-array name="frame_generation_default_modes" translatable="false">
         <item>@string/frame_generation_selected_apps</item>

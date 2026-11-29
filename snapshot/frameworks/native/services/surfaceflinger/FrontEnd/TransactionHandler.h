@@ -58,13 +58,14 @@ public:
         NotReadyUnsignaled,
     };
     using TransactionFilter = std::function<TransactionReadiness(const TransactionFlushState&)>;
+    using ReadyTransactionDeferrer = std::function<bool(const TransactionFlushState&)>;
 
     TransactionReadiness isBarrierSignalledOrExpired(const TransactionFlushState&);
 
     bool hasPendingTransactions();
     // Moves transactions from the lockless queue.
     void collectTransactions();
-    std::vector<QueuedTransactionState> flushTransactions();
+    std::vector<QueuedTransactionState> flushTransactions(const ReadyTransactionDeferrer& = {});
     void addTransactionReadyFilter(TransactionFilter&&);
     void queueTransaction(QueuedTransactionState&&);
 
@@ -95,7 +96,8 @@ private:
     friend class ::android::TestableSurfaceFlinger;
     using TransactionBarrierToken = String16;
 
-    int flushPendingTransactionQueues(std::vector<QueuedTransactionState>&, TransactionFlushState&);
+    int flushPendingTransactionQueues(std::vector<QueuedTransactionState>&, TransactionFlushState&,
+                                      const ReadyTransactionDeferrer&);
     void applyUnsignaledBufferTransaction(std::vector<QueuedTransactionState>&,
                                           TransactionFlushState&);
     void popTransactionFromPending(std::vector<QueuedTransactionState>&, TransactionFlushState&,

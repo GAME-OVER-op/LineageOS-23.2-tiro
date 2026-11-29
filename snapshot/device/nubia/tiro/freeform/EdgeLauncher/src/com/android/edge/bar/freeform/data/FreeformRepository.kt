@@ -15,6 +15,7 @@
  */
 package com.android.edge.bar.freeform.data
 
+import android.app.ActivityOptions
 import android.view.Surface
 
 interface FreeformRepository {
@@ -35,9 +36,11 @@ interface FreeformRepository {
 
     suspend fun moveRootTaskToDisplay(taskId: Int, displayId: Int): Result<Unit>
 
-    suspend fun findRunningTaskId(packageName: String, activityName: String): Int
-
     suspend fun isTaskOnDisplay(taskId: Int, displayId: Int): Boolean
+
+    suspend fun findTaskOnDisplay(packageName: String, userId: Int, displayId: Int): Result<Int?>
+
+    suspend fun openTaskFullscreen(taskId: Int, options: ActivityOptions): Result<Unit>
 
     suspend fun injectBackKey(displayId: Int): Result<Unit>
 

@@ -19,6 +19,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
@@ -27,6 +28,7 @@ import android.os.Looper
 import android.util.Log
 import android.view.Display
 import android.view.Gravity
+import android.view.SurfaceControl
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
@@ -76,6 +78,7 @@ class WindowController(
     private var hasPendingLayout = false
     private var layoutUpdateScheduled = false
     private var enterAnimation: AnimatorSet? = null
+    private var exiting = false
 
     private fun resolvePreferredRefreshRate(): Float {
         return try {
@@ -155,6 +158,7 @@ class WindowController(
     }
 
     fun updateLayout(x: Int, y: Int, width: Int, height: Int) = runOnMain {
+        if (exiting) return@runOnMain
         pendingX = x
         pendingY = y
         pendingWidth = width
@@ -174,6 +178,7 @@ class WindowController(
 
     private fun applyPendingLayout() {
         layoutUpdateScheduled = false
+        if (exiting) return
         if (!hasPendingLayout) return
         hasPendingLayout = false
         windowParams.x = pendingX
@@ -217,7 +222,7 @@ class WindowController(
             enterAnimation = null
             val scaleX = ObjectAnimator.ofFloat(view, View.SCALE_X, view.scaleX, WINDOW_SCALE_TO)
             val scaleY = ObjectAnimator.ofFloat(view, View.SCALE_Y, view.scaleY, WINDOW_SCALE_TO)
-            val alpha = ObjectAnimator.ofFloat(view, View.ALPHA, view.alpha, 0f)
+            val alpha = windowFadeOut(view)
 
             AnimatorSet().apply {
                 playTogether(scaleX, scaleY, alpha)
@@ -233,6 +238,26 @@ class WindowController(
         } ?: onComplete()
     }
 
+    private fun windowFadeOut(view: View): Animator {
+        // SurfaceView draws through a hole in the Compose buffer. Fade the actual
+        // window surface (including the SurfaceView underneath it), not the hole.
+        val root = view.viewRootImpl?.surfaceControl
+        if (root == null || !root.isValid) {
+            return ObjectAnimator.ofFloat(view, View.ALPHA, view.alpha, 0f)
+        }
+        val start = view.alpha
+        fun apply(alpha: Float) {
+            if (root.isValid) {
+                SurfaceControl.Transaction().use { it.setAlpha(root, alpha).apply() }
+            }
+        }
+        apply(start)
+        view.alpha = 1f
+        return ValueAnimator.ofFloat(start, 0f).apply {
+            addUpdateListener { apply(it.animatedValue as Float) }
+        }
+    }
+
     fun requestFocus() = runOnMain {
         composeView?.requestFocus()
     }
@@ -242,6 +267,7 @@ class WindowController(
 
     fun destroy(reason: String, onDestroyed: () -> Unit) = runOnMain {
         Log.i(TAG, "destroy: $reason")
+        exiting = true
         composeView?.let { view ->
             if (view.isAttachedToWindow) {
                 scaleOut {
@@ -264,6 +290,7 @@ class WindowController(
      */
     fun destroyToFullscreen(reason: String, onDestroyed: () -> Unit) = runOnMain {
         Log.i(TAG, "destroyToFullscreen: $reason")
+        exiting = true
         val view = composeView
         if (view == null || !view.isAttachedToWindow) {
             removeWindowInternal()
@@ -292,7 +319,7 @@ class WindowController(
         val translateY = ObjectAnimator.ofFloat(
             view, View.TRANSLATION_Y, view.translationY, view.translationY + bounds.exactCenterY() - centerY,
         )
-        val alpha = ObjectAnimator.ofFloat(view, View.ALPHA, view.alpha, 0f)
+        val alpha = windowFadeOut(view)
 
         AnimatorSet().apply {
             playTogether(scaleX, scaleY, translateX, translateY, alpha)

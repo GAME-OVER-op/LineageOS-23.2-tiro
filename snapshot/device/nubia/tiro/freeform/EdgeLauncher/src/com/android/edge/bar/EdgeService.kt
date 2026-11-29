@@ -15,10 +15,14 @@
  */
 package com.android.edge.bar
 
+import android.Manifest
+import android.app.Activity
 import android.app.ActivityTaskManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.os.IBinder
 import android.os.UserHandle
@@ -41,6 +45,7 @@ class EdgeService : Service() {
         const val ACTION_LAUNCH_DESKTOP_FREEFORM =
             "com.android.edge.bar.ACTION_LAUNCH_DESKTOP_FREEFORM"
         const val ACTION_BRING_ALL_TO_BACK = "com.android.edge.bar.ACTION_BRING_ALL_TO_BACK"
+        const val ACTION_RESUME_FULLSCREEN = "com.android.edge.bar.ACTION_RESUME_FULLSCREEN"
         const val EXTRA_PACKAGE_NAME = "package_name"
         const val EXTRA_ACTIVITY_NAME = "activity_name"
     }
@@ -53,6 +58,21 @@ class EdgeService : Service() {
     private var screenWidth = 0
     private var screenHeight = 0
     private var initialized = false
+    private val fullscreenReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (!isOrderedBroadcast || intent.action != ACTION_RESUME_FULLSCREEN ||
+                intent.getIntExtra(Intent.EXTRA_USER_HANDLE, -1) != UserHandle.myUserId()) return
+            val name = intent.getStringExtra(EXTRA_PACKAGE_NAME) ?: return
+            val window = freeformWM.getWindow(name) ?: return
+            val request = goAsync()
+            if (!window.requestFullscreen { success ->
+                    if (success) request.resultCode = Activity.RESULT_OK
+                    request.finish()
+                }) {
+                request.finish()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -70,8 +90,11 @@ class EdgeService : Service() {
         activityTaskManager =
             getSystemService(Context.ACTIVITY_TASK_SERVICE) as ActivityTaskManager
         freeformWM = FreeformWindowManager.getInstance(this)
+        freeformWM.publishActivePackages()
         taskStackListener = FreeformTaskStackListener(this, freeformWM)
         taskStackListener.register()
+        registerReceiver(fullscreenReceiver, IntentFilter(ACTION_RESUME_FULLSCREEN),
+            Manifest.permission.MANAGE_ACTIVITY_TASKS, null, Context.RECEIVER_EXPORTED)
 
         val bounds = windowManager.currentWindowMetrics.bounds
         screenWidth = bounds.width()
@@ -130,6 +153,7 @@ class EdgeService : Service() {
     }
 
     override fun onDestroy() {
+        if (initialized) unregisterReceiver(fullscreenReceiver)
         if (::taskStackListener.isInitialized) taskStackListener.unregister()
         if (::freeformWM.isInitialized) freeformWM.closeAllWindows()
         initialized = false
@@ -190,13 +214,12 @@ class EdgeService : Service() {
         return try {
             activityTaskManager.getTasks(MAX_TASKS)
                 .filter { task ->
-                    task.topActivity?.packageName == packageName ||
+                    task.userId == UserHandle.myUserId() && task.topActivity != null &&
+                        (task.topActivity?.packageName == packageName ||
                         task.baseActivity?.packageName == packageName ||
-                        task.baseIntent?.component?.packageName == packageName
+                        task.baseIntent?.component?.packageName == packageName)
                 }
-                // Prefer the newest task; stale fullscreen copies carry an old
-                // scaled density and produce a wrong-sized UI on return.
-                .maxByOrNull { it.taskId }
+                .firstOrNull()
                 ?.taskId ?: INVALID_TASK_ID
         } catch (_: Exception) {
             INVALID_TASK_ID

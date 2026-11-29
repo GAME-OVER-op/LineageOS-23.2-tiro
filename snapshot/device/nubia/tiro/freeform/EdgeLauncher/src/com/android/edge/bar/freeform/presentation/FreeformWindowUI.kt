@@ -15,6 +15,7 @@
  */
 package com.android.edge.bar.freeform.presentation
 
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
 import android.os.SystemClock
 import android.util.Log
@@ -43,6 +44,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -77,6 +79,7 @@ fun FreeformWindowContent(
     onMaximizeFullscreen: () -> Unit,
     onUpdateWindowLayout: (Float, Float, Int, Int) -> Unit,
     onSetupSurfaceView: (SurfaceView) -> Unit,
+    fullscreenPreview: Bitmap?,
     surfaceCallback: SurfaceHolder.Callback,
     inputInjector: InputInjector
 ) {
@@ -100,6 +103,7 @@ fun FreeformWindowContent(
             onMaximizeFullscreen = onMaximizeFullscreen,
             onBringToFront = onBringToFront,
             onSetupSurfaceView = onSetupSurfaceView,
+            fullscreenPreview = fullscreenPreview,
             surfaceCallback = surfaceCallback,
             inputInjector = inputInjector
         )
@@ -187,6 +191,7 @@ private fun FullWindowView(
     onMaximizeFullscreen: () -> Unit,
     onBringToFront: () -> Unit,
     onSetupSurfaceView: (SurfaceView) -> Unit,
+    fullscreenPreview: Bitmap?,
     surfaceCallback: SurfaceHolder.Callback,
     inputInjector: InputInjector
 ) {
@@ -270,6 +275,7 @@ private fun FullWindowView(
                     state = state,
                     decorMetrics = decorMetrics,
                     onSetupSurfaceView = onSetupSurfaceView,
+                    fullscreenPreview = fullscreenPreview,
                     surfaceCallback = surfaceCallback,
                     inputInjector = inputInjector
                 )
@@ -353,6 +359,7 @@ private fun BoxScope.WindowSurface(
     state: WindowState,
     decorMetrics: FreeformDecorMetrics,
     onSetupSurfaceView: (SurfaceView) -> Unit,
+    fullscreenPreview: Bitmap?,
     surfaceCallback: SurfaceHolder.Callback,
     inputInjector: InputInjector
 ) {
@@ -404,11 +411,25 @@ private fun BoxScope.WindowSurface(
                             it.holder.addCallback(surfaceCallback)
                         }
                     },
-                    update = { it.visibility = if (isBubbleMode) View.INVISIBLE else View.VISIBLE },
+                    update = {
+                        it.visibility = if (isBubbleMode || fullscreenPreview != null) {
+                            View.INVISIBLE
+                        } else View.VISIBLE
+                    },
                     modifier = Modifier.fillMaxSize()
                 )
 
-                val showVeil = state.isPaused || !state.isSurfaceReady || state.isAppLaunching
+                if (!isBubbleMode && fullscreenPreview != null) {
+                    Image(
+                        bitmap = remember(fullscreenPreview) { fullscreenPreview.asImageBitmap() },
+                        contentDescription = null,
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier.matchParentSize(),
+                    )
+                }
+
+                val showVeil = fullscreenPreview == null &&
+                    (state.isPaused || !state.isSurfaceReady || state.isAppLaunching)
                 if (!isBubbleMode) AnimatedVisibility(
                     visible = showVeil,
                     enter = fadeIn(),

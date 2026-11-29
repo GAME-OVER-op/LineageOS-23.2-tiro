@@ -13,12 +13,17 @@ interpolated per refresh. Other surfaces, including the player controls if they
 are separate layers, stay on their regular composition path.
 
 SurfaceFlinger composites an intermediate only after seeing a stable source
-cadence and a ready future buffer queued for that same layer. Original timestamps
-and the audio clock are unchanged. The active physical display determines available
-slots; the FPS cap does not force a panel mode or change application FPS. If the
-producer sends the next buffer too late, motion is irregular, or the buffer/slot
-is not suitable, composition continues with the original frame. This also means
-an app that submits no lookahead buffers may show no gain at all.
+cadence and two ready buffers for the same layer and producer. It works with
+ordinary BufferQueue producers (including OpenGL ES, Vulkan and MediaCodec), not
+by hooking `eglSwapBuffers` or `vkQueuePresentKHR` in the app. On an available
+lookahead slot it uses the pending future buffer. If an original only becomes
+ready in its own slot at half the active refresh, SF may retain that transaction
+for one vblank, show the midpoint first and then latch the original. This adds
+up to one refresh of visual delay on the latter path (about 8.3 ms at 120 Hz);
+original transaction timestamps and the audio clock are not rewritten. When
+the buffer pair, slot or cadence is unsuitable, originals continue as usual.
+The cap does not force a panel mode or change application FPS. Higher ratios
+such as 30 to 120 at 120 Hz still depend on lookahead.
 
 Protected, secure, HDR, sideband/tunneled and front-buffer content is bypassed,
 as is generation on other or mirrored displays. If the graphics backend cannot
@@ -46,5 +51,7 @@ ADB. Select the desired refresh mode and settings from the phone UI.
 
 `adb shell dumpsys SurfaceFlinger` exposes a Frame generation diagnostic line with
 separate counts for actual blend submissions and signaled physical present fences.
+The selection line counts bounded deferrals and missed opportunities (`noPair`,
+`incompatible`, `noSlot`, `fenceNotReady`). A selection/deferral is not a present.
 Use a Perfetto graphics trace to correlate `FrameGeneration composition`,
 `RE frame interpolation: blend selected` and `FrameGeneration presented`.
