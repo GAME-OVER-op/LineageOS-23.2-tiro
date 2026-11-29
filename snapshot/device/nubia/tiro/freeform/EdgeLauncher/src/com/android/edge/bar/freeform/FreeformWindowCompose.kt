@@ -30,7 +30,6 @@ import kotlin.math.roundToInt
 import androidx.lifecycle.*
 import com.android.edge.bar.freeform.presentation.FreeformWindowContent
 import com.android.edge.bar.freeform.presentation.FreeformWindowViewModel
-import com.android.edge.bar.freeform.presentation.WindowMode
 import com.android.edge.bar.lifecycle.repeatWhenAttached
 
 class FreeformWindowCompose(
@@ -104,7 +103,6 @@ class FreeformWindowCompose(
         }
 
         MaterialTheme(colorScheme = colorScheme) {
-            val fullscreenPreview by viewModel.fullscreenPreview.collectAsState()
             FreeformWindowContent(
                 stateManager = viewModel.stateManager,
                 stateFlow = viewModel.windowState,
@@ -117,7 +115,6 @@ class FreeformWindowCompose(
                 onMaximizeFullscreen = { requestFullscreen() },
                 onUpdateWindowLayout = { x, y, w, h -> windowController.updateLayout(x.roundToInt(), y.roundToInt(), w, h) },
                 onSetupSurfaceView = viewModel::setupSurfaceView,
-                fullscreenPreview = fullscreenPreview,
                 surfaceCallback = this@FreeformWindowCompose,
                 inputInjector = viewModel.inputInjector
             )
@@ -173,9 +170,13 @@ class FreeformWindowCompose(
         fullscreenResults.add(onResult)
         if (fullscreenRequested) return true
         fullscreenRequested = true
-        val started = viewModel.launchFullscreen { success ->
+        val started = viewModel.launchFullscreen(windowController) { success ->
             fullscreenRequested = false
-            if (success) onLaunchedFromLauncher()
+            if (success && !destroyed) {
+                destroyed = true
+                windowController.removeWindow()
+                finishDestroy()
+            }
             val results = fullscreenResults.toList()
             fullscreenResults.clear()
             results.forEach { it(success) }
@@ -194,18 +195,9 @@ class FreeformWindowCompose(
     fun isHostedTask(task: Int, user: Int): Boolean =
         userId == user && viewModel.hostedTaskId == task
 
-    fun onLaunchedFromLauncher() {
+    fun onHostedTaskMovedToFullscreen() {
         if (destroyed || fullscreenRequested) return
-        if (stateManager.state.value.mode == WindowMode.BUBBLE) {
-            destroy("Launched from launcher while minimized")
-            return
-        }
-        destroyed = true
-        Log.i(TAG, "fullscreen handoff from launcher")
-
-        windowController.destroyToFullscreen("Launched from launcher") {
-            finishDestroy()
-        }
+        destroy("Hosted task was moved outside Freeform")
     }
 
     private fun finishDestroy() {

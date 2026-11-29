@@ -55,3 +55,24 @@ The selection line counts bounded deferrals and missed opportunities (`noPair`,
 `incompatible`, `noSlot`, `fenceNotReady`). A selection/deferral is not a present.
 Use a Perfetto graphics trace to correlate `FrameGeneration composition`,
 `RE frame interpolation: blend selected` and `FrameGeneration presented`.
+
+## GPU reserve on tiro
+
+When SurfaceFlinger selects a synthetic composition, it asks the QTI Power HAL
+for a GPU reserve on a separate SurfaceFlinger ADPF session. Hints are sent off
+the compositor thread and coalesced to roughly one renewal per 50 ms. A tight
+GPU completion deadline restores the full reserve; sustained slack reduces it.
+No app FPS vote, display mode, producer fence, or video timestamp is changed.
+
+KGSL has a separate expiring minimum-frequency PM QoS request. The full request
+targets 120% of the pre-reserve GPU frequency, rounded up to a supported OPP;
+the reduced request is 110%. Renewals reuse the baseline and do not compound.
+The request does not modify the normal devfreq minimum or any maximum/thermal
+limit, and expires after 160 ms even if either userspace process stops. Power
+saving, a cancelled composition, or switching off frame generation can release
+it sooner. Frame generation remains usable without this optional backend.
+
+For acceptance testing, compare `FrameGeneration GPU reserve`, `gpu_frequency`,
+GPU completion/present fences, and thermals in the same scene with the stock
+frequency policy and with the reserve enabled. Check idle/pause, screen-off,
+power saving, and that a separate manual GPU floor is not overwritten.

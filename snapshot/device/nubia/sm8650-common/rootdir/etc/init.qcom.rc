@@ -276,6 +276,7 @@ on boot
 
 # msm specific files that need to be created on /data
 on post-fs-data
+    chown system system /sys/class/kgsl/kgsl-3d0/framegen_boost
     mkdir /data/vendor/misc 01771 system system
 
     # Create directory used for dump collection

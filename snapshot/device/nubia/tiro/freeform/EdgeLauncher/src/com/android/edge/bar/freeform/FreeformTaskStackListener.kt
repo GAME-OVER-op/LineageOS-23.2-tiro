@@ -102,15 +102,13 @@ class FreeformTaskStackListener(
 
         if (freeformDisplayId > Display.DEFAULT_DISPLAY && task.displayId == Display.DEFAULT_DISPLAY &&
             window.isHostedTask(task.taskId, task.userId)) {
-            // The app was launched from the normal launcher (or otherwise moved to
-            // the default display). Hand the overlay over with the same grow-and-fade
-            // animation used by the in-overlay "open fullscreen" action instead of
-            // killing the window while the app pops in abruptly.
+            // Explicit handoffs animate before moving the task. If another caller
+            // already moved it, only clean up the old overlay, not a second handoff.
             Log.i(
                 TAG,
                 "Handing freeform window to fullscreen for $packageName: task moved to display ${task.displayId}, freeform display is $freeformDisplayId"
             )
-            window.onLaunchedFromLauncher()
+            window.onHostedTaskMovedToFullscreen()
             return
         }
 

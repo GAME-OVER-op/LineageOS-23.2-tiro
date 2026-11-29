@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "FrameGenerationCadence.h"
+#include "PowerAdvisor/FrameGenerationGpuPolicy.h"
 
 namespace android::surfaceflinger {
 namespace {
@@ -87,6 +88,62 @@ TEST(FrameGenerationCadenceTest, AnchorsVideoTimestampsToOriginalVblank) {
     EXPECT_FLOAT_EQ(.5f, cadence.fraction(last + k120Hz, projected, k120Hz, 120));
     EXPECT_EQ(0, cadence.projectSourceTimestamp(pts, pts - k120Hz));
     EXPECT_EQ(0, cadence.projectSourceTimestamp(pts, pts + 500'000'000));
+}
+
+TEST(FrameGenerationCadenceTest, KeepsHistoryAcrossVsyncPredictorRefits) {
+    constexpr int64_t start = 1'000'000'000;
+    constexpr int64_t slot = 8'280'000;
+    constexpr int64_t nextEstimate = 8'307'000;
+    FrameGenerationCadence cadence;
+    cadence.observe(1, start, 8'311'000);
+    cadence.observe(2, start + 2 * slot, 8'267'000);
+    cadence.observe(3, start + 4 * slot, 8'300'000);
+    cadence.observe(3, start + 5 * slot, 8'276'000); // No original latched here.
+    cadence.observe(4, start + 6 * slot, 8'282'000);
+    const auto next = start + 8 * slot;
+    EXPECT_EQ(next, cadence.predictedNext());
+    EXPECT_FLOAT_EQ(.5f, cadence.fraction(next - slot, next, nextEstimate, 120));
+    EXPECT_TRUE(cadence.canDeferForMidpoint(next, nextEstimate, 120));
+    EXPECT_FALSE(cadence.canDeferForMidpoint(next, nextEstimate, 60));
+
+    cadence.observe(5, next, k60Hz);
+    EXPECT_EQ(0, cadence.predictedNext());
+}
+
+TEST(FrameGenerationCadenceTest, ShortMeasuredVblanksAreStillFullRate) {
+    constexpr int64_t start = 1'000'000'000;
+    constexpr int64_t slot = 8'280'000;
+    FrameGenerationCadence cadence;
+    for (int64_t i = 0; i < 5; ++i) {
+        cadence.observe(i + 1, start + i * slot, k120Hz);
+    }
+    EXPECT_EQ(start + 5 * slot, cadence.predictedNext());
+    EXPECT_FALSE(cadence.canDeferForMidpoint(start + 5 * slot, k120Hz, 120));
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(start + 5 * slot, start + 6 * slot, k120Hz, 120));
+}
+
+TEST(FrameGenerationGpuPolicyTest, UsesFullReserveUntilSustainedGpuSlack) {
+    adpf::impl::FrameGenerationGpuPolicy policy;
+    for (int i = 0; i < 15; ++i) policy.observe(k120Hz, 4'000'000);
+    EXPECT_TRUE(policy.needsFullReserve());
+    policy.observe(k120Hz, 4'000'000);
+    EXPECT_FALSE(policy.needsFullReserve());
+    policy.observe(k120Hz, 2'500'000); // Hysteresis: not yet a tight deadline.
+    EXPECT_FALSE(policy.needsFullReserve());
+    policy.observe(k120Hz, -600'000);
+    EXPECT_TRUE(policy.needsFullReserve());
+}
+
+TEST(FrameGenerationGpuPolicyTest, IdleOrLossOfSlackResetsTheReserveHistory) {
+    adpf::impl::FrameGenerationGpuPolicy policy;
+    for (int i = 0; i < 15; ++i) policy.observe(k60Hz, 7'000'000);
+    policy.observe(k60Hz, 5'000'000);
+    policy.observe(k60Hz, 7'000'000);
+    EXPECT_TRUE(policy.needsFullReserve());
+    for (int i = 0; i < 16; ++i) policy.observe(k60Hz, 7'000'000);
+    EXPECT_FALSE(policy.needsFullReserve());
+    policy.reset();
+    EXPECT_TRUE(policy.needsFullReserve());
 }
 
 } // namespace

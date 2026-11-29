@@ -1,0 +1,4 @@
+type vendor_sysfs_framegen_gpu, sysfs_type, fs_type;
+
+allow hal_power_default vendor_sysfs_framegen_gpu:file { getattr open write };
+allow vendor_init vendor_sysfs_framegen_gpu:file { getattr setattr };

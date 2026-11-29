@@ -20,10 +20,15 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.app.ActivityOptions
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.hardware.display.DisplayManager
+import android.os.Bundle
 import android.os.Handler
+import android.os.IRemoteCallback
 import android.os.Looper
 import android.util.Log
 import android.view.Display
@@ -33,6 +38,8 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import androidx.compose.ui.platform.ComposeView
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 
 class WindowController(
     private val context: Context,
@@ -43,13 +50,11 @@ class WindowController(
         private const val TAG = "WindowController"
         private const val SHOW_DURATION_MS = 420L
         private const val HIDE_DURATION_MS = 300L
-        private const val FULLSCREEN_HANDOFF_DURATION_MS = 450L
         private const val WINDOW_SCALE_FROM = 0.92f
         private const val WINDOW_SCALE_TO = 0.86f
 
         private val SHOW_INTERPOLATOR = PathInterpolator(0.20f, 0.94f, 0.05f, 1f)
         private val HIDE_INTERPOLATOR = PathInterpolator(0.40f, 0f, 0f, 1f)
-        private val FULLSCREEN_HANDOFF_INTERPOLATOR = PathInterpolator(0.20f, 0.90f, 0.20f, 1f)
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -280,60 +285,92 @@ class WindowController(
         } ?: onDestroyed()
     }
 
-    /**
-     * Hand the visible freeform surface over to a fullscreen launch of the same app
-     * (e.g. the user tapped its icon in the normal launcher). `scaleOut` shrinks the
-     * window, which reads as the overlay being killed while the app pops in; here we
-     * grow it to the display bounds while fading out, matching the visual direction
-     * of the in-overlay "open fullscreen" action and keeping the surface alive until
-     * the transition finishes.
-     */
-    fun destroyToFullscreen(reason: String, onDestroyed: () -> Unit) = runOnMain {
-        Log.i(TAG, "destroyToFullscreen: $reason")
-        exiting = true
-        val view = composeView
-        if (view == null || !view.isAttachedToWindow) {
-            removeWindowInternal()
-            onDestroyed()
-            return@runOnMain
+    /** Run the visual transition before moving the live task to the main display. */
+    suspend fun handoffFullscreen(
+        content: View?,
+        preview: Bitmap?,
+        icon: Bitmap?,
+        isBubble: Boolean,
+        moveTask: suspend (ActivityOptions) -> Boolean,
+    ): Boolean {
+        val original = composeView
+        if (original == null || !original.isAttachedToWindow ||
+            original.display?.displayId != Display.DEFAULT_DISPLAY || !ValueAnimator.areAnimatorsEnabled()) {
+            return moveTask(ActivityOptions.makeBasic())
         }
 
-        enterAnimation?.cancel()
-        enterAnimation = null
-        view.pivotX = view.width / 2f
-        view.pivotY = view.height / 2f
+        val source = content?.takeIf { it.isShown && it.width > 0 && it.height > 0 } ?: original
+        val bounds = Rect().also { source.getBoundsOnScreen(it) }
+        if (bounds.isEmpty) return moveTask(ActivityOptions.makeBasic())
+        val view = FullscreenHandoffView(original.context, bounds, preview, icon, isBubble)
+        val params = WindowManager.LayoutParams().apply {
+            type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            width = WindowManager.LayoutParams.MATCH_PARENT
+            height = WindowManager.LayoutParams.MATCH_PARENT
+            format = PixelFormat.TRANSLUCENT
+            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_SECURE
+            privateFlags = WindowManager.LayoutParams.PRIVATE_FLAG_TRUSTED_OVERLAY
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            setFitInsetsTypes(0)
+            title = "FreeformFullscreenHandoff"
+            preferredRefreshRate = windowParams.preferredRefreshRate
+        }
+        try {
+            windowManager.addView(view, params)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Could not attach fullscreen handoff", e)
+            return moveTask(ActivityOptions.makeBasic())
+        }
 
-        val bounds = windowManager.currentWindowMetrics.bounds
-        val fitScale = minOf(
-            bounds.width().toFloat() / view.width.coerceAtLeast(1),
-            bounds.height().toFloat() / view.height.coerceAtLeast(1),
-        ).coerceAtLeast(1f)
-        val origin = IntArray(2).also { view.getLocationOnScreen(it) }
-        val centerX = origin[0] + view.pivotX * view.scaleX
-        val centerY = origin[1] + view.pivotY * view.scaleY
-        val scaleX = ObjectAnimator.ofFloat(view, View.SCALE_X, view.scaleX, fitScale)
-        val scaleY = ObjectAnimator.ofFloat(view, View.SCALE_Y, view.scaleY, fitScale)
-        val translateX = ObjectAnimator.ofFloat(
-            view, View.TRANSLATION_X, view.translationX, view.translationX + bounds.exactCenterX() - centerX,
-        )
-        val translateY = ObjectAnimator.ofFloat(
-            view, View.TRANSLATION_Y, view.translationY, view.translationY + bounds.exactCenterY() - centerY,
-        )
-        val alpha = windowFadeOut(view)
+        val root = original.viewRootImpl?.surfaceControl
+        fun setOriginalAlpha(alpha: Float) {
+            if (root?.isValid == true) {
+                SurfaceControl.Transaction().use { it.setAlpha(root, alpha).apply() }
+            }
+        }
+        var moved = false
+        var hidden = false
+        try {
+            if (!view.awaitFrame()) {
+                moved = moveTask(ActivityOptions.makeBasic())
+                return moved
+            }
+            view.expand()
+            // Submit the last expanded frame before the app can become visible underneath it.
+            view.awaitFrame()
+            setOriginalAlpha(0f)
+            hidden = true
 
-        AnimatorSet().apply {
-            playTogether(scaleX, scaleY, translateX, translateY, alpha)
-            duration = FULLSCREEN_HANDOFF_DURATION_MS
-            interpolator = FULLSCREEN_HANDOFF_INTERPOLATOR
-            addListener(
-                object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        removeWindowInternal()
-                        onDestroyed()
-                    }
-                },
-            )
-            start()
+            val finished = CompletableDeferred<Unit>()
+            val options = ActivityOptions.makeCustomAnimation(context, 0, 0)
+                .setOverrideTaskTransition(true)
+            options.setOnAnimationFinishedListener(object : IRemoteCallback.Stub() {
+                override fun sendResult(data: Bundle?) {
+                    finished.complete(Unit)
+                }
+            })
+            moved = moveTask(options)
+            if (moved) {
+                // Shell may not emit a completion for a direct reparent. Keep the
+                // preview briefly in that case; never hold it indefinitely.
+                withTimeoutOrNull(420) { finished.await() }
+            } else {
+                setOriginalAlpha(1f)
+                hidden = false
+            }
+            view.reveal()
+            return moved
+        } finally {
+            if (hidden && !moved) setOriginalAlpha(1f)
+            try {
+                windowManager.removeViewImmediate(view)
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "Fullscreen handoff was already detached", e)
+            }
         }
     }
 

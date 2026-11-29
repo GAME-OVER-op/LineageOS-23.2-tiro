@@ -16,6 +16,7 @@
 package com.android.edge.bar.freeform.presentation
 
 import android.app.ActivityOptions
+import android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.ActivityInfo
@@ -28,7 +29,6 @@ import com.android.edge.bar.freeform.*
 import com.android.edge.bar.freeform.data.*
 import com.android.edge.bar.freeform.domain.FreeformConstants
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.coroutines.resume
 
@@ -69,7 +69,6 @@ class FreeformWindowViewModel(
     var hostedTaskId = -1
         private set
     private var transferring = false
-    val fullscreenPreview = MutableStateFlow<Bitmap?>(null)
     private var appliedDisplayWidth = 0
     private var appliedDisplayHeight = 0
     private var appliedDisplayDensityDpi = 0
@@ -512,7 +511,6 @@ class FreeformWindowViewModel(
         releaseVirtualDisplay()
 
         surfaceView = null  // SurfaceHolder owns and releases its surface.
-        fullscreenPreview.value = null
 
         scope.cancel()
         freeformWindowManager.removeListener(windowEventListener)
@@ -578,7 +576,7 @@ class FreeformWindowViewModel(
         }
     }
 
-    fun launchFullscreen(onComplete: (Boolean) -> Unit): Boolean {
+    fun launchFullscreen(windowController: WindowController, onComplete: (Boolean) -> Unit): Boolean {
         if (!scope.isActive || displayReleaseStarted || hostedTaskId < 0 ||
             windowState.value.displayId <= Display.DEFAULT_DISPLAY) {
             return false
@@ -592,34 +590,16 @@ class FreeformWindowViewModel(
                 val task = repository.findTaskOnDisplay(packageName, userId, displayId)
                     .getOrThrow() ?: return@launch
                 hostedTaskId = task
-                if (windowState.value.mode != WindowMode.BUBBLE) {
-                    fullscreenPreview.value = captureFullscreenPreview()
-                    if (fullscreenPreview.value != null) delay(32)
-                }
-                // makeScaleUpAnimation already adds the source view's
-                // on-screen location; passing it again as startX/startY offsets
-                // the animation twice and puts it outside the display.
-                val source = overlayView
-                val options = if (source != null && source.isAttachedToWindow) {
-                    ActivityOptions.makeScaleUpAnimation(
-                        source,
-                        0,
-                        0,
-                        source.width.coerceAtLeast(1),
-                        source.height.coerceAtLeast(1),
-                    )
-                } else {
-                    ActivityOptions.makeBasic()
-                }
-                options.setLaunchDisplayId(Display.DEFAULT_DISPLAY)
-                options.setLaunchWindowingMode(android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN)
-                repository.openTaskFullscreen(task, options).getOrThrow()
-                success = repository.isTaskOnDisplay(task, Display.DEFAULT_DISPLAY)
-                if (!success && repository.isTaskOnDisplay(task, displayId)) {
-                    // Some task organizers retain their current root despite launch options.
-                    // Move the same live task explicitly; never start another Activity here.
-                    repository.moveRootTaskToDisplay(task, Display.DEFAULT_DISPLAY).getOrThrow()
-                    success = repository.isTaskOnDisplay(task, Display.DEFAULT_DISPLAY)
+                val state = windowState.value
+                val isBubble = state.mode == WindowMode.BUBBLE
+                val preview = if (isBubble) null else captureFullscreenPreview()
+                success = windowController.handoffFullscreen(
+                    content = if (isBubble) null else surfaceView,
+                    preview = preview,
+                    icon = state.appIcon,
+                    isBubble = isBubble,
+                ) { options ->
+                    moveHostedTaskFullscreen(task, displayId, options)
                 }
                 Log.i(TAG, "Fullscreen handoff task=$task from=$displayId success=$success")
             } catch (e: CancellationException) {
@@ -627,13 +607,28 @@ class FreeformWindowViewModel(
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to show existing task in fullscreen", e)
             } finally {
-                if (!success) {
-                    transferring = false
-                    fullscreenPreview.value = null
-                }
+                if (!success) transferring = false
                 onComplete(success)
             }
         }
         return true
+    }
+
+    private suspend fun moveHostedTaskFullscreen(
+        task: Int, sourceDisplay: Int, options: ActivityOptions,
+    ): Boolean {
+        // The app could have closed or moved while its preview was expanding.
+        // Never restore that task from Recents if it is no longer live here.
+        if (repository.isTaskOnDisplay(task, Display.DEFAULT_DISPLAY)) return true
+        if (!repository.isTaskOnDisplay(task, sourceDisplay)) return false
+        options.setLaunchDisplayId(Display.DEFAULT_DISPLAY)
+        options.setLaunchWindowingMode(WINDOWING_MODE_FULLSCREEN)
+        repository.openTaskFullscreen(task, options).getOrThrow()
+        if (!repository.isTaskOnDisplay(task, Display.DEFAULT_DISPLAY) &&
+            repository.isTaskOnDisplay(task, sourceDisplay)) {
+            // Some task organizers retain their original root despite launch options.
+            repository.moveRootTaskToDisplay(task, Display.DEFAULT_DISPLAY).getOrThrow()
+        }
+        return repository.isTaskOnDisplay(task, Display.DEFAULT_DISPLAY)
     }
 }

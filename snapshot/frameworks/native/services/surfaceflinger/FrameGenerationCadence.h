@@ -11,10 +11,11 @@ namespace android::surfaceflinger {
 class FrameGenerationCadence {
 public:
     void observe(uint64_t frame, int64_t present, int64_t period) {
-        if (frame == mFrame && mPresent > 0 && period == mPeriod) return;
+        const bool samePeriod = sameDisplayPeriod(period);
+        if (frame == mFrame && mPresent > 0 && samePeriod) return;
         const int64_t delta = present - mPresent;
-        const bool valid = mPresent > 0 && frame > mFrame && period == mPeriod &&
-                delta >= period && delta <= 85'000'000;
+        const bool valid = mPresent > 0 && frame > mFrame && samePeriod &&
+                delta >= period - period / 12 && delta <= 85'000'000;
         if (valid && mDelta > 0 && std::abs(delta - mDelta) <= period / 3) {
             mStable = std::min(mStable + 1, 4);
         } else {
@@ -27,7 +28,7 @@ public:
     }
 
     float fraction(int64_t present, int64_t next, int64_t period, int maxFps) const {
-        if (mStable < 2 || period <= 0 || period != mPeriod || present <= mPresent ||
+        if (mStable < 2 || !sameDisplayPeriod(period) || present <= mPresent ||
             next <= present || next - mPresent > 85'000'000) {
             return 0.f;
         }
@@ -69,13 +70,19 @@ public:
     // refresh and defer that original by one vsync. Keep observing its nominal
     // slot so the insertion itself doesn't reset the measured source cadence.
     bool canDeferForMidpoint(int64_t present, int64_t period, int maxFps) const {
-        return period > 0 && period == mPeriod && mStable >= 2 &&
+        return sameDisplayPeriod(period) && mStable >= 2 &&
                 std::abs(mDelta - 2 * period) <= period / 3 &&
                 std::abs(present - predictedNext()) <= period / 3 &&
                 (maxFps == 0 || maxFps * period >= 980'000'000);
     }
 
 private:
+    // The display's live VSync estimate is refitted using present fences. Small
+    // slope changes are normal at a fixed refresh rate and must not erase cadence.
+    bool sameDisplayPeriod(int64_t period) const {
+        return period > 0 && mPeriod > 0 && std::abs(period - mPeriod) <= mPeriod / 50;
+    }
+
     uint64_t mFrame = 0;
     int64_t mPresent = 0;
     int64_t mPeriod = 0;

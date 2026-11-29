@@ -2893,6 +2893,7 @@ void SurfaceFlinger::beginFrameGeneration(PhysicalDisplayId id, nsecs_t present,
     if (mFrameGenerationCommit.policy.enabled && period >= 6'000'000 && period <= 21'000'000) {
         mFrameGenerationCommit.layerStack = getFrameGenerationLayerStack(id);
     }
+    if (!mFrameGenerationCommit.layerStack) mPowerAdvisor->updateFrameGenerationGpuPower(0);
 }
 
 bool SurfaceFlinger::isFrameGenerationLayerEligible(const frontend::LayerSnapshot& layer) const {
@@ -3449,6 +3450,7 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
             layerFE->frameGenerationNext = mFrameGenerationSource->next;
             layerFE->frameGenerationFraction = mFrameGenerationSource->fraction;
             layerFE->frameGenerationUsed = std::make_shared<std::atomic_bool>(false);
+            mPowerAdvisor->updateFrameGenerationGpuPower(mFrameGenerationCommit.period);
             invalidateLayerStack(snapshot.outputFilter,
                                  Region(snapshot.transformedBoundsWithoutTransparentRegion));
             break;
@@ -3588,6 +3590,8 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
                 }
                 if (layerFE->frameGenerationUsed->load(std::memory_order_relaxed)) {
                     submitted = true;
+                    mPowerAdvisor->recordFrameGenerationGpuFence(fence,
+                            pacesetterTarget.expectedPresentTime().ns());
                     ++mFrameGenerationGpuSubmissions;
                     if (mFrameGenerationSource->video) ++mFrameGenerationVideoGpuSubmissions;
                     const auto presentFence = getHwComposer().getPresentFence(pacesetterId);
@@ -3601,6 +3605,7 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
                 }
             }
             if (!submitted) {
+                mPowerAdvisor->updateFrameGenerationGpuPower(0);
                 // A missing client target or unsupported import should not repeatedly
                 // force this layer onto the GPU during playback.
                 ++mFrameGenerationFallbacks;
