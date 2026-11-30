@@ -56,6 +56,16 @@ The selection line counts bounded deferrals and missed opportunities (`noPair`,
 Use a Perfetto graphics trace to correlate `FrameGeneration composition`,
 `RE frame interpolation: blend selected` and `FrameGeneration presented`.
 
+For a specific player or game, obtain its UID from `adb shell cmd package list
+packages -U <package>` and collect `adb shell dumpsys SurfaceFlinger --framegen
+<uid>` before and after playback. This read-only dump separates display gating,
+buffer/texture eligibility, queued and ready transaction heads, timestamp and
+cadence rejections, render submissions, and presentation fences. Queue counters
+count evaluations rather than unique buffers. Up to 32 recent layers of selected
+apps are kept in memory; the diagnostic emits no periodic logcat messages and
+stores no image content. `mediaTagged` refers to the last observed transaction,
+not to all buffers in the layer.
+
 ## GPU reserve on tiro
 
 When SurfaceFlinger selects a synthetic composition, it asks the QTI Power HAL

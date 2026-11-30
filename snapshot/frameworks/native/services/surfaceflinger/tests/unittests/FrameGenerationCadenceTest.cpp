@@ -146,5 +146,32 @@ TEST(FrameGenerationGpuPolicyTest, IdleOrLossOfSlackResetsTheReserveHistory) {
     EXPECT_TRUE(policy.needsFullReserve());
 }
 
+TEST(FrameGenerationDiagnosticsTest, BoundedTableEvictsOldestLayerAndKeepsCountersSeparate) {
+    FrameGenerationDiagnostics diagnostics;
+    for (uint32_t i = 1; i <= FrameGenerationDiagnostics::kMaxLayers; ++i) {
+        diagnostics.observe(i, 10001, "player", i).events.note(FrameGenerationEvent::ReadyHead);
+    }
+    diagnostics.observe(1, 10001, "player", 99);
+    auto& added = diagnostics.observe(100, 10002, std::string(500, 'x'), 100);
+    EXPECT_EQ(FrameGenerationDiagnostics::kMaxName, added.name.size());
+    EXPECT_EQ(nullptr, diagnostics.find(2));
+    ASSERT_NE(nullptr, diagnostics.find(1));
+    EXPECT_EQ(1u, diagnostics.find(1)->events.counts[static_cast<size_t>(FrameGenerationEvent::ReadyHead)]);
+    EXPECT_EQ(0u, added.events.counts[static_cast<size_t>(FrameGenerationEvent::ReadyHead)]);
+}
+
+TEST(FrameGenerationDiagnosticsTest, ReportsDistinctTimingRejections) {
+    constexpr int64_t last = 1'000'000'000;
+    auto cadence = stableCadence(k120Hz, 2, last);
+    const auto due = last + 2 * k120Hz;
+    auto why = FrameGenerationEvent::UsablePair;
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, due, k120Hz, 60, &why));
+    EXPECT_EQ(FrameGenerationEvent::FpsCap, why);
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(due, due, k120Hz, 120, &why));
+    EXPECT_EQ(FrameGenerationEvent::NextSlot, why);
+    EXPECT_FALSE(cadence.canDeferForMidpoint(due + k120Hz, k120Hz, 120, &why));
+    EXPECT_EQ(FrameGenerationEvent::PredictionPhase, why);
+}
+
 } // namespace
 } // namespace android::surfaceflinger

@@ -2858,31 +2858,46 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
     return mustComposite;
 }
 
-std::optional<ui::LayerStack> SurfaceFlinger::getFrameGenerationLayerStack(PhysicalDisplayId id) {
+using FrameGenEvent = surfaceflinger::FrameGenerationEvent;
+
+std::optional<ui::LayerStack> SurfaceFlinger::getFrameGenerationLayerStack(PhysicalDisplayId id,
+                                                                         FrameGenEvent* why) {
     Mutex::Autolock lock(mStateLock);
     const auto display = getFrontInternalDisplayLocked();
-    if (!display || asPhysicalDisplayId(display->getDisplayIdVariant()) != id ||
-        display->getPowerMode() != hal::PowerMode::ON) {
+    if (!display || asPhysicalDisplayId(display->getDisplayIdVariant()) != id) {
+        if (why) *why = FrameGenEvent::NotPrimary;
+        return std::nullopt;
+    }
+    if (display->getPowerMode() != hal::PowerMode::ON) {
+        if (why) *why = FrameGenEvent::DisplayOff;
         return std::nullopt;
     }
     const auto stack = display->getLayerStack();
     if (findDisplay([&](const DisplayDevice& other) {
             return other.getId() != display->getId() && other.getLayerStack() == stack;
         })) {
+        if (why) *why = FrameGenEvent::Mirrored;
         return std::nullopt;
     }
+    if (why) *why = FrameGenEvent::UsableOutput;
     return stack;
 }
 
 void SurfaceFlinger::beginFrameGeneration(PhysicalDisplayId id, nsecs_t present, nsecs_t period,
                                           bool displayMissedFrame) {
     std::erase_if(mFrameGenerationPresentations, [&](const auto& entry) {
+        ftl::FakeGuard guard(kMainThreadContext);
         if (entry.fence->getStatus() == Fence::Status::Signaled) {
             ++mFrameGenerationPresentFences;
+            mFrameGenerationDiagnostics.note(entry.sequence, FrameGenEvent::Presented);
             SFTRACE_INSTANT("FrameGeneration presented");
             return true;
         }
-        return present >= entry.deadline;
+        if (present >= entry.deadline) {
+            mFrameGenerationDiagnostics.note(entry.sequence, FrameGenEvent::PresentTimeout);
+            return true;
+        }
+        return false;
     });
     mFrameGenerationSource.reset();
     mFrameGenerationCommit = {.policy = frameGenerationPolicy(),
@@ -2890,45 +2905,107 @@ void SurfaceFlinger::beginFrameGeneration(PhysicalDisplayId id, nsecs_t present,
                               .present = present,
                               .period = period,
                               .missed = displayMissedFrame};
-    if (mFrameGenerationCommit.policy.enabled && period >= 6'000'000 && period <= 21'000'000) {
-        mFrameGenerationCommit.layerStack = getFrameGenerationLayerStack(id);
+    if (!mFrameGenerationCommit.policy.enabled) {
+        mFrameGenerationDiagnostics.display.note(FrameGenEvent::PolicyOff);
+    } else if (period < 6'000'000 || period > 21'000'000) {
+        mFrameGenerationDiagnostics.display.note(FrameGenEvent::UnsupportedPeriod);
+    } else {
+        auto output = FrameGenEvent::NotPrimary;
+        mFrameGenerationCommit.layerStack = getFrameGenerationLayerStack(id, &output);
+        mFrameGenerationDiagnostics.display.note(output);
+        if (displayMissedFrame) mFrameGenerationDiagnostics.display.note(FrameGenEvent::DisplayMissed);
     }
     if (!mFrameGenerationCommit.layerStack) mPowerAdvisor->updateFrameGenerationGpuPower(0);
 }
 
-bool SurfaceFlinger::isFrameGenerationLayerEligible(const frontend::LayerSnapshot& layer) const {
+FrameGenEvent SurfaceFlinger::frameGenerationLayerStatus(const frontend::LayerSnapshot& layer) const {
     const auto& commit = mFrameGenerationCommit;
-    return commit.layerStack && layer.isVisible && !layer.path.isClone() &&
-            layer.outputFilter.layerStack == *commit.layerStack && layer.externalTexture &&
-            layer.alpha == 1.f && !layer.autoRefresh && !layer.isSecure && !layer.sidebandStream &&
-            !layer.hasProtectedContent && !layer.isFrontBuffered() && !isHdrLayer(layer) &&
-            commit.policy.modeForUid(static_cast<uid_t>(layer.uid.val())) >
-                    FrameGenerationPolicy::kModeNotSelected &&
-            layer.externalTexture->getWidth() >= 320 && layer.externalTexture->getHeight() >= 240 &&
-            (layer.externalTexture->getUsage() & GraphicBuffer::USAGE_HW_TEXTURE);
+    if (!commit.layerStack || layer.outputFilter.layerStack != *commit.layerStack) {
+        return FrameGenEvent::WrongStack;
+    }
+    if (!layer.isVisible) return FrameGenEvent::Hidden;
+    if (layer.path.isClone()) return FrameGenEvent::Clone;
+    if (!layer.externalTexture) return FrameGenEvent::NoTexture;
+    if (layer.alpha != 1.f) return FrameGenEvent::Translucent;
+    if (layer.autoRefresh) return FrameGenEvent::AutoRefresh;
+    if (layer.isSecure) return FrameGenEvent::Secure;
+    if (layer.sidebandStream) return FrameGenEvent::Sideband;
+    if (layer.hasProtectedContent) return FrameGenEvent::Protected;
+    if (layer.isFrontBuffered()) return FrameGenEvent::FrontBuffer;
+    if (isHdrLayer(layer)) return FrameGenEvent::Hdr;
+    if (commit.policy.modeForUid(static_cast<uid_t>(layer.uid.val())) <=
+        FrameGenerationPolicy::kModeNotSelected) return FrameGenEvent::NotSelected;
+    if (layer.externalTexture->getWidth() < 320 || layer.externalTexture->getHeight() < 240) {
+        return FrameGenEvent::SmallBuffer;
+    }
+    if (!(layer.externalTexture->getUsage() & GraphicBuffer::USAGE_HW_TEXTURE)) {
+        return FrameGenEvent::MissingGpuUsage;
+    }
+    return FrameGenEvent::Eligible;
+}
+
+bool SurfaceFlinger::isFrameGenerationLayerEligible(const frontend::LayerSnapshot& layer) const {
+    return frameGenerationLayerStatus(layer) == FrameGenEvent::Eligible;
+}
+
+void SurfaceFlinger::noteFrameGenerationQueue(const QueuedTransactionState& txn,
+                                              FrameGenEvent event) {
+    if (!mFrameGenerationCommit.layerStack) return;
+    // This diagnostic never walks the entirety of a large batched transaction.
+    const size_t limit = std::min<size_t>(txn.states.size(), 8);
+    for (size_t i = 0; i < limit; ++i) {
+        const auto& state = txn.states[i];
+        if (!state.state.bufferData) continue;
+        auto* diag = mFrameGenerationDiagnostics.find(state.layerId);
+        if (!diag) continue;
+        const auto& data = *state.state.bufferData;
+        diag->events.note(event);
+        diag->lastQueueSeen = mFrameGenerationCommit.present;
+        diag->queuedAt = txn.postTime;
+        diag->nextPts = txn.desiredPresentTime;
+        diag->nextFrame = data.frameNumber;
+        diag->nextProducer = data.producerId;
+        diag->transactionLayers = static_cast<uint32_t>(txn.states.size());
+        diag->autoTimestamp = txn.isAutoTimestamp;
+        diag->video = data.flags.test(BufferData::BufferDataChange::frameGenerationVideo);
+    }
 }
 
 std::optional<SurfaceFlinger::FrameGenerationSource> SurfaceFlinger::getFrameGenerationCandidate(
-        const QueuedTransactionState& txn) {
+        const QueuedTransactionState& txn, FrameGenEvent stage) {
     // Never read ahead of synchronized or multi-layer changes, or across a producer switch.
     if (txn.states.size() != 1 || !txn.displays.empty() || !txn.transactionBarriers.empty()) {
+        noteFrameGenerationQueue(txn, FrameGenEvent::ComplexTransaction);
         return std::nullopt;
     }
     const auto& next = txn.states.front();
     const auto& state = next.state;
+    noteFrameGenerationQueue(txn, stage);
+    auto* diag = mFrameGenerationDiagnostics.find(next.layerId);
+    const auto note = [diag](FrameGenEvent event) { if (diag) diag->events.note(event); };
     if (!state.hasBufferChanges() || !state.bufferData || !next.externalTexture) {
+        if (state.hasBufferChanges()) note(FrameGenEvent::NoIncomingBuffer);
         return std::nullopt;
     }
     const auto history = mFrameGenerationHistory.find(next.layerId);
-    if (history == mFrameGenerationHistory.end() ||
-        mFrameGenerationCommit.present < history->second.retryAfter) {
+    if (history == mFrameGenerationHistory.end()) {
+        note(FrameGenEvent::NoHistory);
+        return std::nullopt;
+    }
+    if (mFrameGenerationCommit.present < history->second.retryAfter) {
+        note(FrameGenEvent::Cooldown);
         return std::nullopt;
     }
     const auto* snapshot = mLayerSnapshotBuilder.getSnapshot(next.layerId);
     const auto* requested = mLayerLifecycleManager.getLayerFromId(next.layerId);
     const auto legacy = mLegacyLayers.find(next.layerId);
-    if (!snapshot || !requested || legacy == mLegacyLayers.end() ||
-        !isFrameGenerationLayerEligible(*snapshot)) {
+    if (!snapshot || !requested || legacy == mLegacyLayers.end()) {
+        note(FrameGenEvent::NoLayerState);
+        return std::nullopt;
+    }
+    const auto status = frameGenerationLayerStatus(*snapshot);
+    if (status != FrameGenEvent::Eligible) {
+        note(status);
         return std::nullopt;
     }
     const auto& data = state.bufferData;
@@ -2938,28 +3015,43 @@ std::optional<SurfaceFlinger::FrameGenerationSource> SurfaceFlinger::getFrameGen
     const auto& incoming = next.externalTexture;
     const auto usage = incoming->getUsage();
     const auto& bufferInfo = legacy->second->mBufferInfo;
-    if ((!video && mode != FrameGenerationPolicy::kModeAuto) ||
-        !requested->isSimpleBufferUpdate(state) ||
-        !bufferInfo.mBuffer || bufferInfo.mFrameNumber != snapshot->frameNumber ||
-        bufferInfo.mBuffer->getId() != prev->getId() ||
-        (usage & (static_cast<uint64_t>(GRALLOC_USAGE_PROTECTED) |
-                  AHARDWAREBUFFER_USAGE_FRONT_BUFFER)) ||
-        !(usage & GraphicBuffer::USAGE_HW_TEXTURE) || incoming->getId() == prev->getId() ||
-        incoming->getWidth() != prev->getWidth() || incoming->getHeight() != prev->getHeight() ||
-        incoming->getPixelFormat() != prev->getPixelFormat() ||
-        data->producerId != legacy->second->getDrawingState().producerId ||
-        data->frameNumber != snapshot->frameNumber + 1 ||
-        (data->hasBarrier && data->barrierFrameNumber > snapshot->frameNumber)) {
+    const auto pairStatus = [&]() FTL_FAKE_GUARD(kMainThreadContext) {
+        if (!video && mode != FrameGenerationPolicy::kModeAuto) return FrameGenEvent::VideoOnly;
+        if (!requested->isSimpleBufferUpdate(state)) return FrameGenEvent::ComplexBufferUpdate;
+        if (!bufferInfo.mBuffer || bufferInfo.mFrameNumber != snapshot->frameNumber ||
+            bufferInfo.mBuffer->getId() != prev->getId()) return FrameGenEvent::StaleOriginal;
+        if (usage & GRALLOC_USAGE_PROTECTED) return FrameGenEvent::IncomingProtected;
+        if (usage & AHARDWAREBUFFER_USAGE_FRONT_BUFFER) return FrameGenEvent::IncomingFrontBuffer;
+        if (!(usage & GraphicBuffer::USAGE_HW_TEXTURE)) return FrameGenEvent::IncomingNoGpuUsage;
+        if (incoming->getId() == prev->getId()) return FrameGenEvent::SameBuffer;
+        if (incoming->getWidth() != prev->getWidth() || incoming->getHeight() != prev->getHeight()) {
+            return FrameGenEvent::SizeChanged;
+        }
+        if (incoming->getPixelFormat() != prev->getPixelFormat()) return FrameGenEvent::FormatChanged;
+        if (data->producerId != legacy->second->getDrawingState().producerId) {
+            return FrameGenEvent::ProducerChanged;
+        }
+        if (data->frameNumber != snapshot->frameNumber + 1) return FrameGenEvent::FrameGap;
+        if (data->hasBarrier && data->barrierFrameNumber > snapshot->frameNumber) {
+            return FrameGenEvent::BufferBarrier;
+        }
+        return FrameGenEvent::UsablePair;
+    }();
+    if (pairStatus != FrameGenEvent::UsablePair) {
+        note(pairStatus);
         ++mFrameGenerationInvalidPair;
         return std::nullopt;
     }
     const auto ready = [](const sp<Fence>& fence) {
         return !fence || !fence->isValid() || fence->getStatus() == Fence::Status::Signaled;
     };
-    if (!ready(data->acquireFence) || !ready(snapshot->acquireFence)) {
+    const bool incomingReady = ready(data->acquireFence);
+    if (!incomingReady || !ready(snapshot->acquireFence)) {
+        note(incomingReady ? FrameGenEvent::OriginalFence : FrameGenEvent::IncomingFence);
         ++mFrameGenerationNotReady;
         return std::nullopt;
     }
+    note(FrameGenEvent::UsablePair);
     return FrameGenerationSource{next.layerId, snapshot->frameNumber, prev->getId(), incoming,
                                  data, 0.f, video};
 }
@@ -2971,16 +3063,21 @@ bool SurfaceFlinger::deferFrameGenerationBuffer(const TransactionHandler::Transa
         return txn.states.size() == 1 &&
                 mFrameGenerationSource->nextData == txn.states.front().state.bufferData;
     }
-    if (txn.states.size() != 1 ||
-        state.bufferLayersReadyToPresent.contains(txn.states.front().state.surface.get())) {
+    if (txn.states.size() != 1) {
+        noteFrameGenerationQueue(txn, FrameGenEvent::ComplexTransaction);
         return false;
     }
-    auto candidate = getFrameGenerationCandidate(txn);
+    if (state.bufferLayersReadyToPresent.contains(txn.states.front().state.surface.get())) {
+        noteFrameGenerationQueue(txn, FrameGenEvent::AlreadyQueued);
+        return false;
+    }
+    auto candidate = getFrameGenerationCandidate(txn, FrameGenEvent::ReadyHead);
     if (!candidate) return false;
     auto& history = mFrameGenerationHistory.at(candidate->sequence);
     const auto& commit = mFrameGenerationCommit;
     if (history.deferredFrame == candidate->nextData->frameNumber &&
         history.deferredProducer == candidate->nextData->producerId) {
+        mFrameGenerationDiagnostics.note(candidate->sequence, FrameGenEvent::AlreadyDeferred);
         return false; // Never hold the same original twice, even if a vblank was missed.
     }
     // Reject a seek/old video PTS but allow the decoder's timestamp phase to
@@ -2990,10 +3087,22 @@ bool SurfaceFlinger::deferFrameGenerationBuffer(const TransactionHandler::Transa
             ? history.cadence.projectSourceTimestamp(history.sourceTimestamp,
                                                      txn.desiredPresentTime)
             : commit.present;
-    if ((!txn.isAutoTimestamp && (txn.desiredPresentTime < commit.present - commit.period ||
-                                  txn.desiredPresentTime > commit.present + commit.period)) ||
-        std::abs(projected - commit.present) > commit.period / 2 ||
-        !history.cadence.canDeferForMidpoint(commit.present, commit.period, commit.policy.maxFps)) {
+    if (auto* diag = mFrameGenerationDiagnostics.find(candidate->sequence)) {
+        diag->evaluatedSlot = commit.present;
+        diag->projectedSlot = projected;
+    }
+    auto why = FrameGenEvent::UsablePair;
+    if (!txn.isAutoTimestamp && (txn.desiredPresentTime < commit.present - commit.period ||
+                                 txn.desiredPresentTime > commit.present + commit.period)) {
+        why = FrameGenEvent::DesiredWindow;
+    } else if (std::abs(projected - commit.present) > commit.period / 2) {
+        why = FrameGenEvent::VideoTimestampPhase;
+    } else {
+        history.cadence.canDeferForMidpoint(commit.present, commit.period, commit.policy.maxFps,
+                                          &why);
+    }
+    if (why != FrameGenEvent::UsablePair) {
+        mFrameGenerationDiagnostics.note(candidate->sequence, why);
         ++mFrameGenerationNoSlot;
         return false;
     }
@@ -3001,6 +3110,7 @@ bool SurfaceFlinger::deferFrameGenerationBuffer(const TransactionHandler::Transa
     history.deferredProducer = candidate->nextData->producerId;
     history.deferredAt = commit.present;
     candidate->fraction = .5f;
+    mFrameGenerationDiagnostics.note(candidate->sequence, FrameGenEvent::Deferred);
     mFrameGenerationSource = std::move(candidate);
     ++mFrameGenerationDeferred;
     return true;
@@ -3012,19 +3122,45 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
     const auto& commit = mFrameGenerationCommit;
     const auto [present, period] = std::pair{commit.present, commit.period};
     if (!commit.layerStack || getFrameGenerationLayerStack(id) != commit.layerStack) {
+        if (commit.layerStack) mFrameGenerationDiagnostics.display.note(FrameGenEvent::OutputChanged);
         mFrameGenerationSource.reset();
         mFrameGenerationHistory.clear();
         return restore;
     }
     mLayerSnapshotBuilder.forEachVisibleSnapshot([&](const frontend::LayerSnapshot& snapshot) {
         ftl::FakeGuard guard(kMainThreadContext);
-        if (!isFrameGenerationLayerEligible(snapshot)) return;
+        const auto status = frameGenerationLayerStatus(snapshot);
         const auto sequence = static_cast<uint32_t>(snapshot.sequence);
+        const auto uid = static_cast<uid_t>(snapshot.uid.val());
+        const auto mode = commit.policy.modeForUid(uid);
+        auto* diag = mode > FrameGenerationPolicy::kModeNotSelected &&
+                        (snapshot.externalTexture || snapshot.sidebandStream)
+                ? &mFrameGenerationDiagnostics.observe(sequence, static_cast<uint32_t>(uid),
+                                                       snapshot.name, present)
+                : nullptr;
+        if (diag) {
+            diag->events.note(status);
+            diag->mode = mode;
+            diag->frame = snapshot.frameNumber;
+            diag->alpha = snapshot.alpha;
+            diag->dataspace = static_cast<int32_t>(snapshot.dataspace);
+            if (snapshot.externalTexture) {
+                diag->width = static_cast<uint32_t>(snapshot.externalTexture->getWidth());
+                diag->height = static_cast<uint32_t>(snapshot.externalTexture->getHeight());
+                diag->format = static_cast<int32_t>(snapshot.externalTexture->getPixelFormat());
+                diag->usage = snapshot.externalTexture->getUsage();
+            }
+        }
+        if (status != FrameGenEvent::Eligible) return;
         const auto it = mLegacyLayers.find(sequence);
-        if (it == mLegacyLayers.end()) return;
+        if (it == mLegacyLayers.end()) {
+            if (diag) diag->events.note(FrameGenEvent::NoLegacyLayer);
+            return;
+        }
         const auto& buffer = it->second->mBufferInfo;
         if (!buffer.mBuffer || buffer.mFrameNumber != snapshot.frameNumber ||
             buffer.mBuffer->getId() != snapshot.externalTexture->getId()) {
+            if (diag) diag->events.note(FrameGenEvent::StaleOriginal);
             return;
         }
         auto& history = mFrameGenerationHistory[sequence];
@@ -3040,6 +3176,14 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
                                 period);
         history.sourceTimestamp = buffer.mDesiredPresentTime;
         history.lastSeen = present;
+        if (diag) {
+            diag->producer = producer;
+            diag->originalPts = history.sourceTimestamp;
+            diag->originalSlot = history.cadence.lastOriginalSlot();
+            diag->cadence = history.cadence.sourceInterval();
+            diag->predictedSlot = history.cadence.predictedNext();
+            diag->stable = history.cadence.stableSamples();
+        }
     });
     std::erase_if(mFrameGenerationHistory,
                   [present](const auto& entry) { return entry.second.lastSeen != present; });
@@ -3052,6 +3196,7 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
             mGeometryDirty = true;
             return true;
         }
+        mFrameGenerationDiagnostics.note(source.sequence, FrameGenEvent::CandidateInvalidated);
         mFrameGenerationSource.reset();
     }
     if (commit.missed || mFrameGenerationHistory.empty()) return restore;
@@ -3059,11 +3204,14 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
     int64_t maxPriority = 0;
     mTransactionHandler.forEachPendingQueueHead([&](QueuedTransactionState& txn) {
         ftl::FakeGuard guard(kMainThreadContext);
-        auto candidate = getFrameGenerationCandidate(txn);
+        auto candidate = getFrameGenerationCandidate(txn, FrameGenEvent::PendingHead);
         if (!candidate) return;
         const auto& history = mFrameGenerationHistory.at(candidate->sequence);
         if (history.deferredFrame == candidate->nextData->frameNumber &&
-            history.deferredProducer == candidate->nextData->producerId) return;
+            history.deferredProducer == candidate->nextData->producerId) {
+            mFrameGenerationDiagnostics.note(candidate->sequence, FrameGenEvent::AlreadyDeferred);
+            return;
+        }
 
         nsecs_t nextPresent = txn.desiredPresentTime;
         if (txn.isAutoTimestamp) {
@@ -3074,16 +3222,29 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
             nextPresent = history.cadence.projectSourceTimestamp(history.sourceTimestamp,
                                                                  txn.desiredPresentTime);
         }
+        auto why = FrameGenEvent::NextSlot;
+        if (auto* diag = mFrameGenerationDiagnostics.find(candidate->sequence)) {
+            diag->evaluatedSlot = present;
+            diag->projectedSlot = nextPresent;
+        }
         candidate->fraction = history.cadence.fraction(present, nextPresent, period,
-                                                        commit.policy.maxFps);
+                                                      commit.policy.maxFps, &why);
         if (candidate->fraction <= 0.f) {
+            mFrameGenerationDiagnostics.note(candidate->sequence, why);
             ++mFrameGenerationNoSlot;
             return;
         }
         const int64_t area = static_cast<int64_t>(candidate->next->getWidth()) *
                 candidate->next->getHeight();
         const int64_t priority = area + (candidate->video ? (1LL << 32) : 0);
-        if (priority <= maxPriority) return;
+        if (priority <= maxPriority) {
+            mFrameGenerationDiagnostics.note(candidate->sequence, FrameGenEvent::LowerPriority);
+            return;
+        }
+        if (mFrameGenerationSource) {
+            mFrameGenerationDiagnostics.note(mFrameGenerationSource->sequence,
+                                             FrameGenEvent::LowerPriority);
+        }
         maxPriority = priority;
         mFrameGenerationSource = std::move(candidate);
     });
@@ -3091,6 +3252,7 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
         ++mFrameGenerationNoPair;
         return restore;
     }
+    mFrameGenerationDiagnostics.note(mFrameGenerationSource->sequence, FrameGenEvent::LookaheadSelected);
     mGeometryDirty = true;
     return true;
 }
@@ -3450,10 +3612,17 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
             layerFE->frameGenerationNext = mFrameGenerationSource->next;
             layerFE->frameGenerationFraction = mFrameGenerationSource->fraction;
             layerFE->frameGenerationUsed = std::make_shared<std::atomic_bool>(false);
+            if (auto* diag = mFrameGenerationDiagnostics.find(mFrameGenerationSource->sequence)) {
+                diag->fraction = mFrameGenerationSource->fraction;
+            }
             mPowerAdvisor->updateFrameGenerationGpuPower(mFrameGenerationCommit.period);
             invalidateLayerStack(snapshot.outputFilter,
                                  Region(snapshot.transformedBoundsWithoutTransparentRegion));
             break;
+        }
+        if (!generatedLayer) {
+            mFrameGenerationDiagnostics.note(mFrameGenerationSource->sequence,
+                                             FrameGenEvent::MissingCompositionLayer);
         }
     }
 
@@ -3593,12 +3762,19 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
                     mPowerAdvisor->recordFrameGenerationGpuFence(fence,
                             pacesetterTarget.expectedPresentTime().ns());
                     ++mFrameGenerationGpuSubmissions;
-                    if (mFrameGenerationSource->video) ++mFrameGenerationVideoGpuSubmissions;
+                    const auto sequence = mFrameGenerationSource->sequence;
+                    mFrameGenerationDiagnostics.note(sequence, FrameGenEvent::GpuSubmitted);
+                    if (mFrameGenerationSource->video) {
+                        ++mFrameGenerationVideoGpuSubmissions;
+                        mFrameGenerationDiagnostics.note(sequence, FrameGenEvent::VideoGpuSubmitted);
+                    }
                     const auto presentFence = getHwComposer().getPresentFence(pacesetterId);
                     if (presentFence && presentFence != priorPresentFence && presentFence->isValid()) {
                         mFrameGenerationPresentations.push_back(
                                 {presentFence, pacesetterTarget.expectedPresentTime().ns() +
-                                                       100'000'000});
+                                                       100'000'000, sequence});
+                    } else {
+                        mFrameGenerationDiagnostics.note(sequence, FrameGenEvent::NoPresentFence);
                     }
                     SFTRACE_FORMAT_INSTANT("FrameGeneration composition: %s %.2f",
                                            layer->getDebugName(), mFrameGenerationSource->fraction);
@@ -3609,6 +3785,8 @@ CompositeResultsPerDisplay SurfaceFlinger::composite(
                 // A missing client target or unsupported import should not repeatedly
                 // force this layer onto the GPU during playback.
                 ++mFrameGenerationFallbacks;
+                mFrameGenerationDiagnostics.note(mFrameGenerationSource->sequence,
+                                                 FrameGenEvent::RenderFallback);
                 if (auto history = mFrameGenerationHistory.find(mFrameGenerationSource->sequence);
                     history != mFrameGenerationHistory.end()) {
                     history->second.retryAfter =
@@ -5473,6 +5651,7 @@ TransactionHandler::TransactionReadiness SurfaceFlinger::transactionReadyTimelin
     // for stability reasons.
     if (!transaction.isAutoTimestamp && desiredPresentTime >= expectedPresentTime &&
         desiredPresentTime < expectedPresentTime + 1s) {
+        noteFrameGenerationQueue(transaction, FrameGenEvent::FutureDesiredPresent);
         SFTRACE_FORMAT("not current desiredPresentTime: %" PRId64 " expectedPresentTime: %" PRId64,
                        desiredPresentTime, expectedPresentTime);
         return TransactionReadiness::NotReady;
@@ -5503,6 +5682,7 @@ TransactionHandler::TransactionReadiness SurfaceFlinger::transactionReadyTimelin
     // incorrectly as the frame rate of SF changed before it drained the older transactions.
     if (ftl::to_underlying(vsyncId) == FrameTimelineInfo::INVALID_VSYNC_ID &&
         !mScheduler->isVsyncValid(expectedPresentTime, transaction.originUid)) {
+        noteFrameGenerationQueue(transaction, FrameGenEvent::UidVsyncThrottle);
         SFTRACE_FORMAT("!isVsyncValid expectedPresentTime: %" PRId64 " uid: %d",
                        expectedPresentTime, transaction.originUid);
         return TransactionReadiness::NotReady;
@@ -5511,6 +5691,7 @@ TransactionHandler::TransactionReadiness SurfaceFlinger::transactionReadyTimelin
     // If the client didn't specify desiredPresentTime, use the vsyncId to determine the
     // expected present time of this transaction.
     if (transaction.isAutoTimestamp && frameIsEarly(expectedPresentTime, vsyncId)) {
+        noteFrameGenerationQueue(transaction, FrameGenEvent::FrameTokenEarly);
         SFTRACE_FORMAT("frameIsEarly vsyncId: %" PRId64 " expectedPresentTime: %" PRId64,
                        transaction.frameTimelineInfo.vsyncId, expectedPresentTime);
         return TransactionReadiness::NotReady;
@@ -6720,6 +6901,7 @@ status_t SurfaceFlinger::doDump(int fd, const DumpArgs& args, bool asProto) {
              {"--displays"s, dumper(&SurfaceFlinger::dumpDisplays)},
              {"--edid"s, argsDumper(&SurfaceFlinger::dumpRawDisplayIdentificationData)},
              {"--events"s, dumper(&SurfaceFlinger::dumpEvents)},
+             {"--framegen"s, argsMainThreadDumper(&SurfaceFlinger::dumpFrameGeneration)},
              {"--frametimeline"s, argsDumper(&SurfaceFlinger::dumpFrameTimeline)},
              {"--frontend"s, mainThreadDumper(&SurfaceFlinger::dumpFrontEnd)},
              {"--hdrinfo"s, dumper(&SurfaceFlinger::dumpHdrInfo)},
@@ -6789,6 +6971,60 @@ void SurfaceFlinger::dumpStats(const DumpArgs& args, std::string& result) const 
             layer->dumpFrameStats(result);
         }
     });
+}
+
+void SurfaceFlinger::dumpFrameGeneration(const DumpArgs& args, std::string& result) const {
+    const auto& commit = mFrameGenerationCommit;
+    const std::string uid = args.size() > 1 ? String8(args[1]).c_str() : "";
+    if (!uid.empty() && uid.find_first_not_of("0123456789") != std::string::npos) {
+        result.append("Usage: dumpsys SurfaceFlinger --framegen [uid]\n");
+        return;
+    }
+
+    const auto dumpCounts = [&result](const auto& counters) {
+        for (size_t i = 0; i < counters.counts.size(); ++i) {
+            if (!counters.counts[i]) continue;
+            const auto name = surfaceflinger::kFrameGenerationEventNames[i];
+            StringAppendF(&result, " %.*s=%" PRIu64, static_cast<int>(name.size()), name.data(),
+                          counters.counts[i]);
+        }
+        result.push_back('\n');
+    };
+    StringAppendF(&result, "Frame generation diagnostics: enabled=%d autoAll=%d maxFps=%d "
+                          "periodNs=%" PRId64 " outputEligible=%d pendingPresentFences=%zu\n",
+                  commit.policy.enabled, commit.policy.autoAll, commit.policy.maxFps, commit.period,
+                  commit.layerStack.has_value(), mFrameGenerationPresentations.size());
+    result.append("Display evaluations:");
+    dumpCounts(mFrameGenerationDiagnostics.display);
+    result.append("Recent layers (up to 32; queue counters count evaluations, not unique frames):\n");
+    for (const auto& layer : mFrameGenerationDiagnostics.layers()) {
+        if (!layer.lastSeen || (!uid.empty() && uid != std::to_string(layer.uid))) continue;
+        StringAppendF(&result, "  layer=%u uid=%u mode=%d seenAgoMs=%.2f %s\n", layer.id, layer.uid,
+                      layer.mode, static_cast<double>(commit.present - layer.lastSeen) / 1e6,
+                      layer.name.c_str());
+        StringAppendF(&result, "    buffer=%ux%u format=0x%x usage=0x%" PRIx64
+                              " dataspace=0x%x alpha=%.3f frame=%" PRIu64 " producer=%u\n",
+                      layer.width, layer.height, static_cast<uint32_t>(layer.format), layer.usage,
+                      static_cast<uint32_t>(layer.dataspace), static_cast<double>(layer.alpha),
+                      layer.frame, layer.producer);
+        StringAppendF(&result, "    originalPtsNs=%" PRId64 " originalSlotNs=%" PRId64
+                              " cadenceNs=%" PRId64 " stable=%d predictedNextNs=%" PRId64 "\n",
+                      layer.originalPts, layer.originalSlot, layer.cadence, layer.stable,
+                      layer.predictedSlot);
+        if (layer.lastQueueSeen) {
+            StringAppendF(&result, "    queueSeenNs=%" PRId64 " postedNs=%" PRId64
+                                  " nextPtsNs=%" PRId64 " nextFrame=%" PRIu64
+                                  " nextProducer=%u states=%u mediaTagged=%d autoTimestamp=%d\n",
+                          layer.lastQueueSeen, layer.queuedAt, layer.nextPts, layer.nextFrame,
+                          layer.nextProducer, layer.transactionLayers, layer.video,
+                          layer.autoTimestamp);
+            StringAppendF(&result, "    evaluatedSlotNs=%" PRId64 " projectedNextNs=%" PRId64
+                                  " lastBlendFraction=%.2f\n",
+                          layer.evaluatedSlot, layer.projectedSlot, static_cast<double>(layer.fraction));
+        }
+        result.append("   ");
+        dumpCounts(layer.events);
+    }
 }
 
 void SurfaceFlinger::clearStats(const DumpArgs& args, std::string&) {

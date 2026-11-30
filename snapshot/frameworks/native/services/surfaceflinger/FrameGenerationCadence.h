@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "FrameGenerationDiagnostics.h"
+
 namespace android::surfaceflinger {
 
 // One cadence per layer. Observe original presentations, never synthesized frames.
@@ -27,18 +29,28 @@ public:
         mPeriod = period;
     }
 
-    float fraction(int64_t present, int64_t next, int64_t period, int maxFps) const {
-        if (mStable < 2 || !sameDisplayPeriod(period) || present <= mPresent ||
-            next <= present || next - mPresent > 85'000'000) {
+    float fraction(int64_t present, int64_t next, int64_t period, int maxFps,
+                   FrameGenerationEvent* why = nullptr) const {
+        const auto reject = [why](FrameGenerationEvent reason) {
+            if (why) *why = reason;
             return 0.f;
-        }
+        };
+        if (mStable < 2) return reject(FrameGenerationEvent::CadenceUnstable);
+        if (!sameDisplayPeriod(period)) return reject(FrameGenerationEvent::CadencePeriod);
+        if (present <= mPresent) return reject(FrameGenerationEvent::OriginalSlot);
+        if (next <= present) return reject(FrameGenerationEvent::NextSlot);
+        if (next - mPresent > 85'000'000) return reject(FrameGenerationEvent::SourceGap);
         const int64_t nextDelta = next - mPresent;
-        if (std::abs(nextDelta - mDelta) > period / 2) return 0.f;
+        if (std::abs(nextDelta - mDelta) > period / 2) {
+            return reject(FrameGenerationEvent::CadenceDrift);
+        }
         const auto slots = (nextDelta + period / 2) / period;
         const auto step = (present - mPresent + period / 2) / period;
-        if (slots < 2 || slots > 6 || step < 1 || step >= slots ||
-            std::abs(present - mPresent - step * period) > period / 3) {
-            return 0.f;
+        if (slots < 2 || slots > 6 || step < 1 || step >= slots) {
+            return reject(FrameGenerationEvent::SlotRatio);
+        }
+        if (std::abs(present - mPresent - step * period) > period / 3) {
+            return reject(FrameGenerationEvent::SlotPhase);
         }
         // Use only even divisions of the source interval: e.g. at 120 Hz the
         // 60 cap permits 30 -> 60, but not an uneven 24 -> 48 cadence.
@@ -47,13 +59,16 @@ public:
         for (int64_t stride = minStep; stride < slots; ++stride) {
             if (slots % stride == 0) {
                 return step % stride == 0 ? static_cast<float>(step) / static_cast<float>(slots)
-                                          : 0.f;
+                                          : reject(FrameGenerationEvent::FpsCap);
             }
         }
-        return 0.f;
+        return reject(FrameGenerationEvent::FpsCap);
     }
 
     int64_t predictedNext() const { return mStable >= 2 ? mPresent + mDelta : 0; }
+    int64_t lastOriginalSlot() const { return mPresent; }
+    int64_t sourceInterval() const { return mDelta; }
+    int stableSamples() const { return mStable; }
 
     // A codec's requested time and the vblank at which the buffer is actually
     // latched can differ by several milliseconds. Use the source interval but
@@ -69,11 +84,22 @@ public:
     // For a just-ready original (not a lookahead buffer), insert only at half
     // refresh and defer that original by one vsync. Keep observing its nominal
     // slot so the insertion itself doesn't reset the measured source cadence.
-    bool canDeferForMidpoint(int64_t present, int64_t period, int maxFps) const {
-        return sameDisplayPeriod(period) && mStable >= 2 &&
-                std::abs(mDelta - 2 * period) <= period / 3 &&
-                std::abs(present - predictedNext()) <= period / 3 &&
-                (maxFps == 0 || maxFps * period >= 980'000'000);
+    bool canDeferForMidpoint(int64_t present, int64_t period, int maxFps,
+                            FrameGenerationEvent* why = nullptr) const {
+        const auto reject = [why](FrameGenerationEvent reason) {
+            if (why) *why = reason;
+            return false;
+        };
+        if (!sameDisplayPeriod(period)) return reject(FrameGenerationEvent::CadencePeriod);
+        if (mStable < 2) return reject(FrameGenerationEvent::CadenceUnstable);
+        if (std::abs(mDelta - 2 * period) > period / 3) {
+            return reject(FrameGenerationEvent::NotHalfRefresh);
+        }
+        if (std::abs(present - predictedNext()) > period / 3) {
+            return reject(FrameGenerationEvent::PredictionPhase);
+        }
+        if (maxFps != 0 && maxFps * period < 980'000'000) return reject(FrameGenerationEvent::FpsCap);
+        return true;
     }
 
 private:

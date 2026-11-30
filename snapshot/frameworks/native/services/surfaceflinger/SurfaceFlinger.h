@@ -838,9 +838,14 @@ private:
     bool updateFrameGeneration(PhysicalDisplayId) REQUIRES(kMainThreadContext);
     bool deferFrameGenerationBuffer(const TransactionHandler::TransactionFlushState&)
             REQUIRES(kMainThreadContext);
-    std::optional<ui::LayerStack> getFrameGenerationLayerStack(PhysicalDisplayId)
+    std::optional<ui::LayerStack> getFrameGenerationLayerStack(
+            PhysicalDisplayId, surfaceflinger::FrameGenerationEvent* why = nullptr)
             EXCLUDES(mStateLock);
+    surfaceflinger::FrameGenerationEvent frameGenerationLayerStatus(
+            const frontend::LayerSnapshot&) const REQUIRES(kMainThreadContext);
     bool isFrameGenerationLayerEligible(const frontend::LayerSnapshot&) const
+            REQUIRES(kMainThreadContext);
+    void noteFrameGenerationQueue(const QueuedTransactionState&, surfaceflinger::FrameGenerationEvent)
             REQUIRES(kMainThreadContext);
 
     uint32_t updateLayerCallbacksAndStats(const FrameTimelineInfo&, ResolvedComposerState&,
@@ -1312,6 +1317,8 @@ private:
     void captureRenderDocFrame(std::string& result);
     void dumpStats(const DumpArgs& args, std::string& result) const
             REQUIRES(mStateLock, kMainThreadContext);
+    void dumpFrameGeneration(const DumpArgs& args, std::string& result) const
+            REQUIRES(kMainThreadContext);
     void clearStats(const DumpArgs& args, std::string& result) REQUIRES(kMainThreadContext);
     void dumpTimeStats(const DumpArgs& args, bool asProto, std::string& result) const;
     void dumpFrameTimeline(const DumpArgs& args, std::string& result) const;
@@ -1693,7 +1700,8 @@ private:
         bool missed = false;
     };
     FrameGenerationCommit mFrameGenerationCommit GUARDED_BY(kMainThreadContext);
-    std::optional<FrameGenerationSource> getFrameGenerationCandidate(const QueuedTransactionState&)
+    std::optional<FrameGenerationSource> getFrameGenerationCandidate(
+            const QueuedTransactionState&, surfaceflinger::FrameGenerationEvent)
             REQUIRES(kMainThreadContext);
     std::unordered_map<uint32_t, FrameGenerationHistory> mFrameGenerationHistory
             GUARDED_BY(kMainThreadContext);
@@ -1708,9 +1716,12 @@ private:
     std::atomic<uint64_t> mFrameGenerationInvalidPair{0};
     std::atomic<uint64_t> mFrameGenerationNoSlot{0};
     std::atomic<uint64_t> mFrameGenerationNotReady{0};
+    surfaceflinger::FrameGenerationDiagnostics mFrameGenerationDiagnostics
+            GUARDED_BY(kMainThreadContext);
     struct FrameGenerationPresentation {
         sp<Fence> fence;
         nsecs_t deadline;
+        uint32_t sequence;
     };
     std::vector<FrameGenerationPresentation> mFrameGenerationPresentations
             GUARDED_BY(kMainThreadContext);
