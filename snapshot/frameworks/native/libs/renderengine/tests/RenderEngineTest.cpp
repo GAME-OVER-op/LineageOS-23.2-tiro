@@ -1963,25 +1963,37 @@ TEST_P(RenderEngineTest, drawLayers_interpolatesPremultipliedFrames) {
     layer.alpha = 1.f;
     auto& source = layer.source.buffer;
     source.previousFrame = allocateAndFillSourceBuffer(1, 1, ubyte4(128, 0, 0, 128));
-    source.previousFrameFence = Fence::NO_FENCE;
     source.buffer = allocateAndFillSourceBuffer(1, 1, ubyte4(0, 64, 0, 64));
-
-    // A large change at the midpoint weights the current sample by 0.7 instead of 0.5.
-    source.interpolationFraction = 0.5f;
     source.interpolationUsed = std::make_shared<std::atomic_bool>(false);
-    invokeDraw(display, {layer});
-    EXPECT_TRUE(source.interpolationUsed->load());
-    expectBufferColor(Point(0, 0), 38, 45, 0, 83, 1);
+    const auto expectBlend = [&](float fraction, ubyte4 expected) {
+        SCOPED_TRACE(fraction);
+        source.interpolationFraction = fraction;
+        source.interpolationUsed->store(false);
+        invokeDraw(display, {layer});
+        EXPECT_TRUE(source.interpolationUsed->load());
+        expectBufferColor(Point(0, 0), expected.r, expected.g, expected.b, expected.a, 1);
+    };
+
+    const ubyte4 midpoint(64, 32, 0, 96);
+    const ubyte4 quarter(99, 15, 0, 114);
+    expectBlend(0.5f, midpoint);
+    expectBlend(0.25f, quarter);
+
+    // LayerFE can bind the incoming frame as history and complement the fraction.
+    source.previousFrame.swap(source.buffer);
+    expectBlend(0.5f, midpoint);
+    expectBlend(0.75f, quarter);
 
     // Fractions outside the interval select the exact endpoint.
     source.interpolationUsed = std::make_shared<std::atomic_bool>(false);
     source.interpolationFraction = -1.f;
     invokeDraw(display, {layer});
     EXPECT_FALSE(source.interpolationUsed->load());
-    expectBufferColor(Point(0, 0), 128, 0, 0, 128, 1);
+    expectBufferColor(Point(0, 0), 0, 64, 0, 64, 1);
     source.interpolationFraction = 2.f;
     invokeDraw(display, {layer});
-    expectBufferColor(Point(0, 0), 0, 64, 0, 64, 1);
+    EXPECT_FALSE(source.interpolationUsed->load());
+    expectBufferColor(Point(0, 0), 128, 0, 0, 128, 1);
 }
 
 TEST_P(RenderEngineTest, drawLayers_interpolationRequiresMatchingFrameSize) {
@@ -2014,7 +2026,7 @@ TEST_P(RenderEngineTest, drawLayers_interpolationRequiresMatchingFrameSize) {
     expectBufferColor(Point(0, 0), 48, 0, 0, 255, 1);
 }
 
-TEST_P(RenderEngineTest, drawLayers_interpolationFallsBackToHistoryWhenCurrentCannotBeSampled) {
+TEST_P(RenderEngineTest, drawLayers_interpolationRejectsUnreadableCurrentFrame) {
     if (!GetParam()->apiSupported()) {
         GTEST_SKIP();
     }
@@ -2038,9 +2050,13 @@ TEST_P(RenderEngineTest, drawLayers_interpolationFallsBackToHistoryWhenCurrentCa
     source.interpolationFraction = 0.5f;
     source.interpolationUsed = std::make_shared<std::atomic_bool>(false);
 
-    invokeDraw(display, {layer});
+    // History can hold a future frame; it must not replace an unreadable current frame.
+    auto future = mRE->drawLayers(display, {layer}, mBuffer, base::unique_fd());
+    ASSERT_TRUE(future.valid());
+    auto result = future.get();
+    ASSERT_FALSE(result.ok());
+    EXPECT_EQ(BAD_VALUE, result.error());
     EXPECT_FALSE(source.interpolationUsed->load());
-    expectBufferColor(Point(0, 0), 40, 0, 0, 255, 1);
 }
 
 TEST_P(RenderEngineTest, drawLayers_fillBuffer_premultipliesAlpha) {

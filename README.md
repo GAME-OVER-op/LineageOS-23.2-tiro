@@ -6,8 +6,8 @@ Maintainer: GAME_OVER_op
 
 This repository contains the complete custom source state used to build the current ROM. It is a
 plain "snapshot" repository (not an AOSP `repo` checkout): all locally modified and added source
-files are stored verbatim under `snapshot/`, binary patches (HEAD -> working tree) under `patches/`,
-and restore metadata/scripts under `metadata/` and `scripts/`.
+files are stored verbatim under `snapshot/`, with removal and verification metadata under
+`metadata/`. Use `scripts/apply-changes.sh` to restore the current state; `patches/` is historical.
 
 ## Restore
 
@@ -26,15 +26,16 @@ cd /path/to/android-source && ./build.sh
 
 - exact pinned Android manifest (`manifest-pinned.xml`);
 - complete copies of every modified/added source file under `snapshot/`;
-- per-project binary patches under `patches/` (from the base commits in `metadata/base-revisions.tsv`);
 - modified device/common Nubia trees, including the restored **Nubia Settings** app
   (fan/cooler, RGB lighting, hardware triggers) and its native services under
   `snapshot/device/nubia/sm8650-common/parts/` and `.../hardware/`;
 - **Freeform / EdgeLauncher** integration (virtual-display based floating windows,
-  smooth scale-up fullscreen expansion and DPI restoration) under
+  icon-only resizing and live fullscreen task transfer) under
   `snapshot/device/nubia/tiro/freeform/`. Minimize-to-bubble keeps the window's
   `SurfaceView`/virtual display mounted and never powers the display off, so
-  reopening does not recreate the app Activity or lose playback/task state;
+  reopening the bubble does not itself tear down the hosted task. Ordinary launcher icons
+  close the overlay before running the original launcher intent. See the
+  [transition scenarios](snapshot/device/nubia/tiro/docs/freeform-transitions.md);
 - custom SystemUI per-app volume implementation (AppVolumeController + dialog sliders/binder);
 - Launcher3 overview freeform action;
 - audio HAL / DTS:X Ultra changes, SELinux changes, ABL payload, LTE+ carrier config;
@@ -74,7 +75,7 @@ build host under `/mnt/axion-build/nubia-fw/`.
 
 ```bash
 lunch lineage_tiro-bp3a-userdebug
-m bacon -j16
+m bacon -j12
 ```
 
 Do **not** use `lunch lineage_tiro trunk_staging userdebug`. The `trunk_staging` release is a

@@ -144,7 +144,6 @@ class FreeformWindowManager private constructor(private val context: Context) {
     fun closeWindow(packageName: String) {
         windows[packageName]?.let { window ->
             window.destroy("Closed by window manager")
-            unregisterWindow(packageName, window)
         }
     }
 

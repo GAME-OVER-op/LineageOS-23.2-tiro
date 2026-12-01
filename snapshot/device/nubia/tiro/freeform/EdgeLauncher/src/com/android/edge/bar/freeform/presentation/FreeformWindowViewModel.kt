@@ -20,7 +20,6 @@ import android.app.WindowConfiguration.WINDOWING_MODE_FULLSCREEN
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.ActivityInfo
-import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -30,6 +29,8 @@ import com.android.edge.bar.freeform.data.*
 import com.android.edge.bar.freeform.domain.FreeformConstants
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlin.coroutines.resume
 
 class FreeformWindowViewModel(
@@ -72,6 +73,7 @@ class FreeformWindowViewModel(
     private var appliedDisplayWidth = 0
     private var appliedDisplayHeight = 0
     private var appliedDisplayDensityDpi = 0
+    private val holderSize = MutableStateFlow(0 to 0)
 
     var overlayView: View? = null
 
@@ -89,7 +91,9 @@ class FreeformWindowViewModel(
             densityDpi = density,
             initialX = initialX,
             initialY = initialY,
-            initialMode = if (desktopMode) WindowMode.DESKTOP else WindowMode.NORMAL
+            initialMode = if (desktopMode) WindowMode.DESKTOP else WindowMode.NORMAL,
+            awaitOutputFrame = ::awaitResizedOutput,
+            appliedSurfaceSize = { appliedDisplayWidth to appliedDisplayHeight },
         )
     }
     
@@ -128,6 +132,32 @@ class FreeformWindowViewModel(
     
     val windowState: StateFlow<WindowState> get() = stateManager.state
 
+    fun onHolderChanged(width: Int, height: Int) {
+        holderSize.value = width to height
+    }
+
+    private suspend fun awaitResizedOutput(width: Int, height: Int) {
+        val host = surfaceView ?: return
+        // Binder acceptance is not a frame. Wait for the requested buffer geometry and
+        // a subsequent BLAST commit, bounded for paused/static producers.
+        withTimeoutOrNull(500L) {
+            holderSize.first { it.first == width && it.second == height }
+            if (surfaceView !== host || !host.holder.surface.isValid) return@withTimeoutOrNull
+            suspendCancellableCoroutine<Unit> { ready ->
+                try {
+                    SurfaceControl.Transaction().use { tx ->
+                        tx.addTransactionCommittedListener(context.mainExecutor) {
+                            if (ready.isActive) ready.resume(Unit)
+                        }
+                        host.applyTransactionToFrame(tx)
+                    }
+                } catch (_: IllegalStateException) {
+                    if (ready.isActive) ready.resume(Unit)
+                }
+            }
+        }
+    }
+
     fun setupSurfaceView(view: SurfaceView) {
         surfaceView = view
         val (width, height) = stateManager.getAppSurfaceDimensions()
@@ -139,7 +169,7 @@ class FreeformWindowViewModel(
         view.isFocusableInTouchMode = true
 
         view.setOnTouchListener { v, event ->
-            if (transferring || displayReleaseStarted) return@setOnTouchListener true
+            if (transferring || displayReleaseStarted || windowState.value.geometryMasked) return@setOnTouchListener true
             val currentState = stateManager.state.value
             val displayId = currentState.displayId
             if (displayId != Display.INVALID_DISPLAY && displayId > 0) {
@@ -202,10 +232,14 @@ class FreeformWindowViewModel(
                 appliedDisplayDensityDpi = targetDensity
                 surfaceView?.let { inputInjector.setScale(it.width, it.height, width, height) }
                 Log.d(TAG, "Virtual display resized to ${width}x${height} at ${targetDensity}dpi")
-                saveCurrentWindowState()
+                if (!windowState.value.isResizing && stateManager.getAppSurfaceDimensions() == (width to height)) {
+                    saveCurrentWindowState()
+                }
             }
             .onFailure {
-                surfaceView?.holder?.setFixedSize(appliedDisplayWidth, appliedDisplayHeight)
+                if (appliedDisplayWidth > 0 && appliedDisplayHeight > 0) {
+                    surfaceView?.holder?.setFixedSize(appliedDisplayWidth, appliedDisplayHeight)
+                }
                 Log.e(TAG, "Failed to resize virtual display", it)
             }
     }
@@ -506,9 +540,9 @@ class FreeformWindowViewModel(
         overlayView?.requestFocus()
     }
 
-    fun destroy() {
+    fun destroy(afterRelease: (Boolean) -> Unit) {
         stateManager.destroy()
-        releaseVirtualDisplay()
+        releaseVirtualDisplay(afterRelease)
 
         surfaceView = null  // SurfaceHolder owns and releases its surface.
 
@@ -519,15 +553,19 @@ class FreeformWindowViewModel(
     /** Hold the virtual display until the overlay is detached, even during handoff. */
     private var displayReleaseStarted = false
 
-    private fun releaseVirtualDisplay() {
-        if (displayReleaseStarted) return
+    private fun releaseVirtualDisplay(afterRelease: (Boolean) -> Unit) {
+        check(!displayReleaseStarted)
         displayReleaseStarted = true
-        val token = (repository as? FreeformRepositoryImpl)?.getAppToken() ?: return
-        val releaseScope = serviceScope ?: CoroutineScope(SupervisorJob() + Dispatchers.Main)
-        releaseScope.launch(NonCancellable) {
-            repository.releaseDisplay(token)
-                .onSuccess { Log.i(TAG, "Display released successfully") }
-                .onFailure { Log.e(TAG, "Failed to release display", it) }
+        val token = (repository as? FreeformRepositoryImpl)?.getAppToken()
+        CoroutineScope(Dispatchers.Main).launch {
+            var released = token == null
+            try {
+                // The framework parks the hosted task behind Home before releasing this display.
+                if (token != null) released = repository.releaseDisplay(token)
+                    .onFailure { Log.e(TAG, "Failed to release display", it) }.isSuccess
+            } finally {
+                afterRelease(released)
+            }
         }
     }
 
@@ -549,33 +587,6 @@ class FreeformWindowViewModel(
         }
     }
 
-    private suspend fun captureFullscreenPreview(): Bitmap? = withTimeoutOrNull(160) {
-        val host = surfaceView ?: return@withTimeoutOrNull null
-        val rect = host.holder.surfaceFrame
-        if (!host.holder.surface.isValid || rect.width() <= 0 || rect.height() <= 0) {
-            return@withTimeoutOrNull null
-        }
-        val scale = minOf(1f, 960f / maxOf(rect.width(), rect.height()))
-        suspendCancellableCoroutine { continuation ->
-            val bitmap = Bitmap.createBitmap((rect.width() * scale).toInt().coerceAtLeast(1),
-                (rect.height() * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
-            try {
-                // The freeform virtual display is non-secure; protected content isn't captured.
-                PixelCopy.request(host, bitmap, { result ->
-                    if (result == PixelCopy.SUCCESS && continuation.isActive) {
-                        continuation.resume(bitmap)
-                    } else {
-                        bitmap.recycle()
-                        if (continuation.isActive) continuation.resume(null)
-                    }
-                }, handler)
-            } catch (e: IllegalArgumentException) {
-                bitmap.recycle()
-                continuation.resume(null)
-            }
-        }
-    }
-
     fun launchFullscreen(windowController: WindowController, onComplete: (Boolean) -> Unit): Boolean {
         if (!scope.isActive || displayReleaseStarted || hostedTaskId < 0 ||
             windowState.value.displayId <= Display.DEFAULT_DISPLAY) {
@@ -590,15 +601,7 @@ class FreeformWindowViewModel(
                 val task = repository.findTaskOnDisplay(packageName, userId, displayId)
                     .getOrThrow() ?: return@launch
                 hostedTaskId = task
-                val state = windowState.value
-                val isBubble = state.mode == WindowMode.BUBBLE
-                val preview = if (isBubble) null else captureFullscreenPreview()
-                success = windowController.handoffFullscreen(
-                    content = if (isBubble) null else surfaceView,
-                    preview = preview,
-                    icon = state.appIcon,
-                    isBubble = isBubble,
-                ) { options ->
+                success = windowController.handoffFullscreen { options ->
                     moveHostedTaskFullscreen(task, displayId, options)
                 }
                 Log.i(TAG, "Fullscreen handoff task=$task from=$displayId success=$success")
@@ -617,7 +620,7 @@ class FreeformWindowViewModel(
     private suspend fun moveHostedTaskFullscreen(
         task: Int, sourceDisplay: Int, options: ActivityOptions,
     ): Boolean {
-        // The app could have closed or moved while its preview was expanding.
+        // The app could have closed or moved while its hosting display was being queried.
         // Never restore that task from Recents if it is no longer live here.
         if (repository.isTaskOnDisplay(task, Display.DEFAULT_DISPLAY)) return true
         if (!repository.isTaskOnDisplay(task, sourceDisplay)) return false

@@ -71,6 +71,7 @@ public:
     std::unique_ptr<surfaceflinger::frontend::LayerSnapshot> mSnapshot;
     // Set only around the primary display's composition of one synthetic slot.
     std::shared_ptr<renderengine::ExternalTexture> frameGenerationNext;
+    sp<Fence> frameGenerationNextFence;
     float frameGenerationFraction = 0.f;
     std::shared_ptr<std::atomic_bool> frameGenerationUsed;
 

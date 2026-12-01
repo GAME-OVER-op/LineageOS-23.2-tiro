@@ -25,6 +25,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
 import android.os.IBinder
+import android.os.ResultReceiver
+import android.os.SystemClock
 import android.os.UserHandle
 import android.view.Display
 import android.view.WindowManager
@@ -45,7 +47,7 @@ class EdgeService : Service() {
         const val ACTION_LAUNCH_DESKTOP_FREEFORM =
             "com.android.edge.bar.ACTION_LAUNCH_DESKTOP_FREEFORM"
         const val ACTION_BRING_ALL_TO_BACK = "com.android.edge.bar.ACTION_BRING_ALL_TO_BACK"
-        const val ACTION_RESUME_FULLSCREEN = "com.android.edge.bar.ACTION_RESUME_FULLSCREEN"
+        const val ACTION_PREPARE_OPEN = "com.android.edge.bar.ACTION_PREPARE_LAUNCHER_OPEN"
         const val EXTRA_PACKAGE_NAME = "package_name"
         const val EXTRA_ACTIVITY_NAME = "activity_name"
     }
@@ -60,17 +62,15 @@ class EdgeService : Service() {
     private var initialized = false
     private val fullscreenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (!isOrderedBroadcast || intent.action != ACTION_RESUME_FULLSCREEN ||
+            if (!isOrderedBroadcast || intent.action != ACTION_PREPARE_OPEN ||
                 intent.getIntExtra(Intent.EXTRA_USER_HANDLE, -1) != UserHandle.myUserId()) return
+            if (SystemClock.uptimeMillis() >= intent.getLongExtra("deadline", 0L)) return
             val name = intent.getStringExtra(EXTRA_PACKAGE_NAME) ?: return
             val window = freeformWM.getWindow(name) ?: return
-            val request = goAsync()
-            if (!window.requestFullscreen { success ->
-                    if (success) request.resultCode = Activity.RESULT_OK
-                    request.finish()
-                }) {
-                request.finish()
-            }
+            val reply = intent.getParcelableExtra("reply", ResultReceiver::class.java) ?: return
+            if (window.onLauncherOpen(intent.getIntExtra(Intent.EXTRA_USER_HANDLE, -1)) { code ->
+                    reply.send(code, null)
+                }) resultCode = Activity.RESULT_OK // accepted; reply follows actual display release
         }
     }
 
@@ -93,7 +93,7 @@ class EdgeService : Service() {
         freeformWM.publishActivePackages()
         taskStackListener = FreeformTaskStackListener(this, freeformWM)
         taskStackListener.register()
-        registerReceiver(fullscreenReceiver, IntentFilter(ACTION_RESUME_FULLSCREEN),
+        registerReceiver(fullscreenReceiver, IntentFilter(ACTION_PREPARE_OPEN),
             Manifest.permission.MANAGE_ACTIVITY_TASKS, null, Context.RECEIVER_EXPORTED)
 
         val bounds = windowManager.currentWindowMetrics.bounds

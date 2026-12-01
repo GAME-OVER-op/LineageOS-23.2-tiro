@@ -49,7 +49,6 @@ sealed class WindowEvent {
     data class Minimize(val preferCurrentPosition: Boolean = false) : WindowEvent()
     object BubbleTap : WindowEvent()
 
-    object ResizeEnd : WindowEvent()
 
     object Maximize : WindowEvent()
 
@@ -102,6 +101,7 @@ data class WindowState(
     val appIcon: Bitmap? = null,
     val appName: String = "",
     val isResizing: Boolean = false,
+    val geometryMasked: Boolean = false,
     
     val snapPosition: WindowSnapping.SnapPosition? = null,
     
@@ -121,7 +121,9 @@ class FreeformStateManager(
     private val densityDpi: Float,
     initialX: Float = 0f,
     initialY: Float = 0f,
-    private val initialMode: WindowMode = WindowMode.NORMAL
+    private val initialMode: WindowMode = WindowMode.NORMAL,
+    private val awaitOutputFrame: suspend (Int, Int) -> Unit,
+    private val appliedSurfaceSize: () -> Pair<Int, Int>,
 ) {
     companion object {
         private const val TAG = "FreeformStateManager"
@@ -172,12 +174,38 @@ class FreeformStateManager(
         return width.coerceAtLeast(1) to (height - appSurfaceVerticalInset).coerceAtLeast(1)
     }
 
-    private suspend fun resizeDisplaySurface() {
+    private var geometryEpoch = 0L
+    private var revealJob: Job? = null
+
+    private fun beginGeometryChange(drag: Boolean = false) {
+        ++geometryEpoch
+        revealJob?.cancel()
+        updateState { copy(geometryMasked = true, isResizing = drag) }
+    }
+
+    // Submit display changes in order; waiting for a buffer must never block the next gesture.
+    private fun resizeDisplaySurface() {
+        val epoch = geometryEpoch
         val (displayWidth, displayHeight) = getAppSurfaceDimensions()
-        val completion = CompletableDeferred<Result<Unit>>()
-        _effect.emit(FreeformEffect.ResizeDisplay(displayWidth, displayHeight, completion))
-        completion.await()
-            .onFailure { Log.e(TAG, "Failed to resize display surface", it) }
+        revealJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val completion = CompletableDeferred<Result<Unit>>()
+                _effect.emit(FreeformEffect.ResizeDisplay(displayWidth, displayHeight, completion))
+                val result = completion.await()
+                if (result.isSuccess) {
+                    awaitOutputFrame(displayWidth, displayHeight)
+                } else if (epoch == geometryEpoch) {
+                    Log.w(TAG, "Could not apply overlay geometry", result.exceptionOrNull())
+                    val (w, h) = appliedSurfaceSize()
+                    if (w > 0 && h > 0) updateState {
+                        val outerHeight = h + appSurfaceVerticalInset
+                        copy(width = w, height = outerHeight, savedWidth = w, savedHeight = outerHeight)
+                    }
+                }
+            } finally {
+                if (epoch == geometryEpoch) updateState { copy(geometryMasked = false) }
+            }
+        }
     }
     
     init {
@@ -227,7 +255,6 @@ class FreeformStateManager(
             is WindowEvent.Minimize -> handleMinimize(event.preferCurrentPosition)
             is WindowEvent.BubbleTap -> handleBubbleExpand()
             
-            is WindowEvent.ResizeEnd -> handleResizeEnd()
             is WindowEvent.Maximize -> handleMaximize()
 
             is WindowEvent.ResizeToFullscreen -> handleResizeToFullscreen()
@@ -264,7 +291,7 @@ class FreeformStateManager(
                     isLandscape = isLandscape
                 )
             }
-            bubbleNeedsResize = !bubbleNeedsResize
+            bubbleNeedsResize = true
             snapBubbleToSafeZone()
             return
         }
@@ -273,8 +300,7 @@ class FreeformStateManager(
         
         Log.d(TAG, "Handling window rotation without changing configured size")
         
-        surfaceEventsManager.dispatch(SurfaceEvent.ShowVeilRequested(VeilReason.RESIZE_STARTED))
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationStarted("orientation_change"))
+        beginGeometryChange()
         
         // Rotate the existing rectangle exactly. Do not run the normal resize
         // coercion here: screen margins/status-bar limits can shave pixels from
@@ -286,17 +312,13 @@ class FreeformStateManager(
             copy(
                 width = newWidth,
                 height = newHeight,
-                isLandscape = isLandscape,
-                isPaused = true
+                isLandscape = isLandscape
             )
         }
         clampWindowToSafeZone()
         
         resizeDisplaySurface()
         
-        delay(FreeformConstants.DELAY_SURFACE_SETTLE_MS)
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationCompleted("orientation_change"))
-        dispatch(WindowEvent.SurfaceSettled)
     }
     
     private fun handleDisplayPaused() {
@@ -414,10 +436,15 @@ class FreeformStateManager(
             bubbleX = (screenWidth - bubbleSizePx - safeEdge).toFloat()
         }
 
-        bubbleNeedsResize = false
+        // A minimize racing an unfinished gesture must apply the saved size on restore.
+        bubbleNeedsResize = currentState.geometryMasked
+        ++geometryEpoch
+        revealJob?.cancel()
         updateState {
             copy(
                 mode = WindowMode.BUBBLE,
+                geometryMasked = false,
+                isResizing = false,
                 savedX = x,
                 savedY = y,
                 savedWidth = width,
@@ -464,28 +491,18 @@ class FreeformStateManager(
                 height = targetHeight,
                 savedBubbleX = x,
                 savedBubbleY = y,
-                isPaused = resizeNeeded
+                geometryMasked = resizeNeeded
             )
         }
 
         if (resizeNeeded) {
-            surfaceEventsManager.dispatch(SurfaceEvent.ShowVeilRequested(VeilReason.BUBBLE_EXPAND))
-            surfaceEventsManager.dispatch(SurfaceEvent.OperationStarted("bubble_expand"))
-
-            // A rotation while minimized changed the saved rectangle. Otherwise
-            // the live surface is already the right size and needs no veil.
+            beginGeometryChange()
             resizeDisplaySurface()
-            delay(FreeformConstants.DELAY_SURFACE_SETTLE_MS)
-            dispatch(WindowEvent.SurfaceSettled)
-            surfaceEventsManager.dispatch(SurfaceEvent.OperationCompleted("bubble_expand"))
         }
     }
 
     private fun handleResizeStart() {
-        updateState { copy(isResizing = true) }
-        surfaceEventsManager.dispatch(SurfaceEvent.ShowVeilRequested(VeilReason.RESIZE_STARTED))
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationStarted("resize"))
-        updateState { copy(isPaused = true) }
+        if (!currentState.isDestroyed && currentState.mode != WindowMode.BUBBLE) beginGeometryChange(drag = true)
     }
     
     private fun coerceWindowSizeForMode(
@@ -523,6 +540,7 @@ class FreeformStateManager(
     }
 
     private fun handleResize(newWidth: Int, newHeight: Int, newX: Float) {
+        if (!currentState.isResizing || currentState.isDestroyed) return
         val (width, height) = coerceWindowSizeForMode(newWidth, newHeight)
 
         if (newX.isNaN()) {
@@ -532,7 +550,8 @@ class FreeformStateManager(
         }
     }
 
-    private suspend fun handleResizeEnd() {
+    private fun handleResizeEnd() {
+        if (!currentState.isResizing || currentState.isDestroyed) return
         updateState { 
             copy(
                 isResizing = false,
@@ -543,16 +562,12 @@ class FreeformStateManager(
 
         resizeDisplaySurface()
 
-        delay(FreeformConstants.DELAY_SURFACE_SETTLE_MS)
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationCompleted("resize"))
-        dispatch(WindowEvent.SurfaceSettled)
     }
     
     private suspend fun handleMaximize() {
         if (currentState.mode != WindowMode.NORMAL) return
         
-        surfaceEventsManager.dispatch(SurfaceEvent.ShowVeilRequested(VeilReason.RESIZE_STARTED))
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationStarted("maximize"))
+        beginGeometryChange()
         
         val padding = context.dpToPx(32)
         val maxWidth = screenWidth - (padding * 2)
@@ -584,23 +599,18 @@ class FreeformStateManager(
                 // different density for the same window ("loses the previous
                 // form/DPI" when switching back and forth).
                 savedWidth = targetWidth,
-                savedHeight = targetHeight,
-                isPaused = true
+                savedHeight = targetHeight
             )
         }
         
         resizeDisplaySurface()
         
-        delay(FreeformConstants.DELAY_SURFACE_SETTLE_MS)
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationCompleted("maximize"))
-        dispatch(WindowEvent.SurfaceSettled)
     }
 
     private suspend fun handleResizeToFullscreen() {
         if (currentState.mode != WindowMode.DESKTOP) return
 
-        surfaceEventsManager.dispatch(SurfaceEvent.ShowVeilRequested(VeilReason.RESIZE_STARTED))
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationStarted("resize_fullscreen"))
+        beginGeometryChange()
 
         val taskbarHeight = context.dpToPx(FreeformConstants.DESKTOP_TASKBAR_HEIGHT_DP)
         val statusBarHeight = context.dpToPx(FreeformConstants.DESKTOP_STATUS_BAR_HEIGHT_DP)
@@ -616,23 +626,18 @@ class FreeformStateManager(
                 width = targetWidth,
                 height = targetHeight,
                 savedWidth = targetWidth,
-                savedHeight = targetHeight,
-                isPaused = true
+                savedHeight = targetHeight
             )
         }
 
         resizeDisplaySurface()
 
-        delay(FreeformConstants.DELAY_SURFACE_SETTLE_MS)
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationCompleted("resize_fullscreen"))
-        dispatch(WindowEvent.SurfaceSettled)
     }
 
     private suspend fun handleResizeToHalf(isLeft: Boolean) {
         if (currentState.mode != WindowMode.DESKTOP) return
 
-        surfaceEventsManager.dispatch(SurfaceEvent.ShowVeilRequested(VeilReason.RESIZE_STARTED))
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationStarted("resize_half"))
+        beginGeometryChange()
 
         val taskbarHeight = context.dpToPx(FreeformConstants.DESKTOP_TASKBAR_HEIGHT_DP)
         val statusBarHeight = context.dpToPx(FreeformConstants.DESKTOP_STATUS_BAR_HEIGHT_DP)
@@ -648,16 +653,12 @@ class FreeformStateManager(
                 width = targetWidth,
                 height = targetHeight,
                 savedWidth = targetWidth,
-                savedHeight = targetHeight,
-                isPaused = true
+                savedHeight = targetHeight
             )
         }
 
         resizeDisplaySurface()
 
-        delay(FreeformConstants.DELAY_SURFACE_SETTLE_MS)
-        surfaceEventsManager.dispatch(SurfaceEvent.OperationCompleted("resize_half"))
-        dispatch(WindowEvent.SurfaceSettled)
     }
 
     private fun snapBubbleToSafeZone() {
@@ -815,7 +816,7 @@ class FreeformStateManager(
     }
     
     fun onResizeEnd() {
-        dispatch(WindowEvent.ResizeEnd)
+        handleResizeEnd()
     }
     
     fun onMaximize() {
@@ -871,6 +872,8 @@ class FreeformStateManager(
     }
     
     fun destroy() {
+        ++geometryEpoch
+        revealJob?.cancel()
         cancelBubblePositionAnimation()
         val displayId = currentState.displayId
         if (displayId >= 0) {

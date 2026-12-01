@@ -22,13 +22,9 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.ActivityOptions
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.PixelFormat
-import android.graphics.Rect
 import android.hardware.display.DisplayManager
-import android.os.Bundle
 import android.os.Handler
-import android.os.IRemoteCallback
 import android.os.Looper
 import android.util.Log
 import android.view.Display
@@ -38,8 +34,6 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.PathInterpolator
 import androidx.compose.ui.platform.ComposeView
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeoutOrNull
 
 class WindowController(
     private val context: Context,
@@ -285,91 +279,22 @@ class WindowController(
         } ?: onDestroyed()
     }
 
-    /** Run the visual transition before moving the live task to the main display. */
+    /** Hide the old window as a unit. Never enlarge a virtual-display buffer on the panel. */
     suspend fun handoffFullscreen(
-        content: View?,
-        preview: Bitmap?,
-        icon: Bitmap?,
-        isBubble: Boolean,
         moveTask: suspend (ActivityOptions) -> Boolean,
     ): Boolean {
-        val original = composeView
-        if (original == null || !original.isAttachedToWindow ||
-            original.display?.displayId != Display.DEFAULT_DISPLAY || !ValueAnimator.areAnimatorsEnabled()) {
-            return moveTask(ActivityOptions.makeBasic())
-        }
-
-        val source = content?.takeIf { it.isShown && it.width > 0 && it.height > 0 } ?: original
-        val bounds = Rect().also { source.getBoundsOnScreen(it) }
-        if (bounds.isEmpty) return moveTask(ActivityOptions.makeBasic())
-        val view = FullscreenHandoffView(original.context, bounds, preview, icon, isBubble)
-        val params = WindowManager.LayoutParams().apply {
-            type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            width = WindowManager.LayoutParams.MATCH_PARENT
-            height = WindowManager.LayoutParams.MATCH_PARENT
-            format = PixelFormat.TRANSLUCENT
-            flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_SECURE
-            privateFlags = WindowManager.LayoutParams.PRIVATE_FLAG_TRUSTED_OVERLAY
-            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            setFitInsetsTypes(0)
-            title = "FreeformFullscreenHandoff"
-            preferredRefreshRate = windowParams.preferredRefreshRate
-        }
-        try {
-            windowManager.addView(view, params)
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Could not attach fullscreen handoff", e)
-            return moveTask(ActivityOptions.makeBasic())
-        }
-
-        val root = original.viewRootImpl?.surfaceControl
-        fun setOriginalAlpha(alpha: Float) {
-            if (root?.isValid == true) {
-                SurfaceControl.Transaction().use { it.setAlpha(root, alpha).apply() }
-            }
-        }
+        val original = composeView ?: return false
+        val root = original.viewRootImpl?.surfaceControl ?: return false
+        if (!root.isValid || exiting) return false
         var moved = false
-        var hidden = false
         try {
-            if (!view.awaitFrame()) {
-                moved = moveTask(ActivityOptions.makeBasic())
-                return moved
-            }
-            view.expand()
-            // Submit the last expanded frame before the app can become visible underneath it.
-            view.awaitFrame()
-            setOriginalAlpha(0f)
-            hidden = true
-
-            val finished = CompletableDeferred<Unit>()
-            val options = ActivityOptions.makeCustomAnimation(context, 0, 0)
-                .setOverrideTaskTransition(true)
-            options.setOnAnimationFinishedListener(object : IRemoteCallback.Stub() {
-                override fun sendResult(data: Bundle?) {
-                    finished.complete(Unit)
-                }
-            })
-            moved = moveTask(options)
-            if (moved) {
-                // Shell may not emit a completion for a direct reparent. Keep the
-                // preview briefly in that case; never hold it indefinitely.
-                withTimeoutOrNull(420) { finished.await() }
-            } else {
-                setOriginalAlpha(1f)
-                hidden = false
-            }
-            view.reveal()
+            SurfaceControl.Transaction().use { it.setAlpha(root, 0f).apply() }
+            moved = moveTask(ActivityOptions.makeCustomAnimation(context, 0, 0)
+                .setOverrideTaskTransition(true))
             return moved
         } finally {
-            if (hidden && !moved) setOriginalAlpha(1f)
-            try {
-                windowManager.removeViewImmediate(view)
-            } catch (e: IllegalArgumentException) {
-                Log.w(TAG, "Fullscreen handoff was already detached", e)
+            if (!moved && root.isValid && !exiting) {
+                SurfaceControl.Transaction().use { it.setAlpha(root, 1f).apply() }
             }
         }
     }

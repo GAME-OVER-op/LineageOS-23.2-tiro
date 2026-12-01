@@ -35,6 +35,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,7 +59,7 @@ fun BottomResizeBar(
     onLeftResize: (Float, Float) -> Unit,
     onBack: () -> Unit,
     onRightResize: (Float, Float) -> Unit,
-    onResizeStart: () -> Unit,
+    onResizeStart: () -> Boolean,
     onResizeEnd: () -> Unit,
     cornerRadius: Dp,
     barWidth: Dp = RESIZE_HANDLE_BOTTOM_WIDTH_DP.dp,
@@ -149,29 +151,35 @@ private fun ResizeDot(color: Color) {
     )
 }
 
+@Composable
 private fun Modifier.resize2dInput(
     onResize: (Float, Float) -> Unit,
-    onResizeStart: () -> Unit,
+    onResizeStart: () -> Boolean,
     onResizeEnd: () -> Unit
-): Modifier = pointerInput(onResize, onResizeStart, onResizeEnd) {
-    awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
-        var dragged = false
-        var accumulatedX = 0f
-        var accumulatedY = 0f
-        drag(down.id) { change ->
-            val dragAmount = change.position - change.previousPosition
-            accumulatedX += dragAmount.x
-            accumulatedY += dragAmount.y
-            if (!dragged) {
-                dragged = true
-                onResizeStart()
+): Modifier {
+    val resize by rememberUpdatedState(onResize)
+    val start by rememberUpdatedState(onResizeStart)
+    val end by rememberUpdatedState(onResizeEnd)
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            var owner: Boolean? = null
+            var accumulatedX = 0f
+            var accumulatedY = 0f
+            try {
+                drag(down.id) { change ->
+                    if (owner == null) owner = start()
+                    if (owner == true) {
+                        val amount = change.position - change.previousPosition
+                        accumulatedX += amount.x
+                        accumulatedY += amount.y
+                        change.consume()
+                        resize(accumulatedX, accumulatedY)
+                    }
+                }
+            } finally {
+                if (owner == true) end()
             }
-            change.consume()
-            onResize(accumulatedX, accumulatedY)
-        }
-        if (dragged) {
-            onResizeEnd()
         }
     }
 }

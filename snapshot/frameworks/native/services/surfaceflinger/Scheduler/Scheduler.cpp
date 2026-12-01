@@ -1,0 +1,1883 @@
+/*
+ * Copyright 2018 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#define ATRACE_TAG ATRACE_TAG_GRAPHICS
+
+#include "Scheduler.h"
+
+#include <android-base/properties.h>
+#include <android-base/stringprintf.h>
+#include <android/hardware/configstore/1.0/ISurfaceFlingerConfigs.h>
+#include <android/hardware/configstore/1.1/ISurfaceFlingerConfigs.h>
+#include <common/trace.h>
+#include <configstore/Utils.h>
+#include <ftl/concat.h>
+#include <ftl/enum.h>
+#include <ftl/fake_guard.h>
+#include <ftl/small_map.h>
+#include <gui/WindowInfo.h>
+#include <system/window.h>
+#include <ui/DisplayMap.h>
+#include <ui/StaticDisplayInfo.h>
+#include <utils/Timers.h>
+
+#include <scheduler/interface/ICompositor.h>
+
+#include <cinttypes>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <numeric>
+
+#include <common/FlagManager.h>
+#include "EventThread.h"
+#include "FrameRateOverrideMappings.h"
+#include "FrameTimeline.h"
+#include "FrontEnd/LayerHandle.h"
+#include "Layer.h"
+#include "OneShotTimer.h"
+#include "RefreshRateStats.h"
+#include "SurfaceFlingerFactory.h"
+#include "SurfaceFlingerProperties.h"
+#include "TimeStats/TimeStats.h"
+#include "VsyncConfiguration.h"
+#include "VsyncController.h"
+#include "VsyncSchedule.h"
+
+namespace android::scheduler {
+
+Scheduler::Scheduler(ICompositor& compositor, ISchedulerCallback& callback, FeatureFlags features,
+                     surfaceflinger::Factory& factory, Fps activeRefreshRate, TimeStats& timeStats)
+      : android::impl::MessageQueue(compositor),
+        mFeatures(features),
+        mVsyncConfiguration(factory.createVsyncConfiguration(activeRefreshRate)),
+        mVsyncModulator(sp<VsyncModulator>::make(mVsyncConfiguration->getCurrentConfigs())),
+        mRefreshRateStats(std::make_unique<RefreshRateStats>(timeStats, activeRefreshRate)),
+        mSchedulerCallback(callback) {}
+
+Scheduler::~Scheduler() {
+    // MessageQueue depends on VsyncSchedule, so first destroy it.
+    // Otherwise, MessageQueue will get destroyed after Scheduler's dtor,
+    // which will cause a use-after-free issue.
+    Impl::destroyVsync();
+
+    // Stop timers and wait for their threads to exit.
+    mDisplayPowerTimers.clear();
+    mTouchTimer.reset();
+
+    // Stop idle timer and clear callbacks, as the RefreshRateSelector may outlive the Scheduler.
+    demotePacesetterDisplay(
+            {.toggleIdleTimer =
+                     !FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()});
+
+    if (FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()) {
+        std::scoped_lock lock(mDisplayLock);
+        for (auto& [_, display] : mDisplays) {
+            display.selectorPtr->stopIdleTimer();
+        }
+    }
+}
+
+void Scheduler::initVsync(TokenManager& tokenManager, std::chrono::nanoseconds workDuration) {
+    Impl::initVsyncInternal(getVsyncSchedule()->getDispatch(), tokenManager, workDuration);
+}
+
+void Scheduler::startTimers() {
+    using namespace sysprop;
+    using namespace std::string_literals;
+
+    const int32_t defaultTouchTimerValue = sysprop::enable_frame_rate_override(true) ? 200 : 0;
+    if (const int32_t millis = set_touch_timer_ms(defaultTouchTimerValue); millis > 0) {
+        // Touch events are coming to SF every 100ms, so the timer needs to be higher than that
+        mTouchTimer.emplace(
+                "TouchTimer", std::chrono::milliseconds(millis),
+                [this] { touchTimerCallback(TimerState::Reset); },
+                [this] { touchTimerCallback(TimerState::Expired); });
+        mTouchTimer->start();
+    }
+
+    {
+        ftl::FakeGuard guard(mDisplayLock);
+        mShouldStartPowerTimers = true;
+        for (const auto& [id, _] : mDisplays) {
+            if (FlagManager::getInstance().follower_arbitrary_refresh_rate_selection() ||
+                mPacesetterDisplayId == id) {
+                startPowerTimer(id);
+            }
+        }
+    }
+}
+
+void Scheduler::startPowerTimer(PhysicalDisplayId displayId) {
+    // Skip startPowerTimer() for initial hotplug(s) that happen before startTimers()
+    if (!mShouldStartPowerTimers) {
+        return;
+    }
+    {
+        std::scoped_lock lock(mPolicyLock);
+        mPolicy.displayPowerTimers.try_emplace(displayId, TimerState::Expired);
+        mPolicy.displayPowerModes.try_emplace(displayId, hal::PowerMode::ON);
+    }
+
+    if (const int64_t millis = sysprop::set_display_power_timer_ms(0); millis > 0) {
+        auto timer = std::make_unique<OneShotTimer>(
+                "DisplayPowerTimer", std::chrono::milliseconds(millis),
+                [this, displayId] { displayPowerTimerCallback(displayId, TimerState::Reset); },
+                [this, displayId] { displayPowerTimerCallback(displayId, TimerState::Expired); });
+        auto [it, _] = mDisplayPowerTimers.try_emplace(displayId, std::move(timer));
+        it->second->start();
+    }
+}
+
+void Scheduler::initializeIdleTimer(PhysicalDisplayId displayId) {
+    if (!FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()) {
+        return;
+    }
+
+    const auto& displayOpt = FTL_FAKE_GUARD(mDisplayLock, mDisplays.get(displayId));
+    if (!displayOpt.has_value()) {
+        return;
+    }
+
+    {
+        std::scoped_lock lock(mPolicyLock);
+        mPolicy.idleTimers.try_emplace(displayId, TimerState::Reset);
+    }
+
+    displayOpt->get().selectorPtr->setIdleTimerCallbacks(
+            {.platform = {.onReset =
+                                  [this, displayId] {
+                                      idleTimerCallback(displayId, TimerState::Reset);
+                                  },
+                          .onExpired =
+                                  [this, displayId] {
+                                      idleTimerCallback(displayId, TimerState::Expired);
+                                  }},
+             .kernel = {.onReset =
+                                [this, displayId] {
+                                    kernelIdleTimerCallback(displayId, TimerState::Reset);
+                                },
+                        .onExpired =
+                                [this, displayId] {
+                                    kernelIdleTimerCallback(displayId, TimerState::Expired);
+                                }},
+             .vrr = {.onReset =
+                             [this, displayId] {
+                                 mSchedulerCallback.vrrDisplayIdle(displayId, false);
+                             },
+                     .onExpired =
+                             [this, displayId] {
+                                 mSchedulerCallback.vrrDisplayIdle(displayId, true);
+                             }}});
+}
+
+bool Scheduler::designatePacesetterDisplay(std::optional<PhysicalDisplayId> pacesetterId) {
+    pacesetterId = selectPacesetterDisplay(pacesetterId);
+
+    // Skip an unnecessary demotion/promotion cycle if there's no work to do.
+    if ((ftl::FakeGuard(mDisplayLock), mPacesetterDisplayId == *pacesetterId)) {
+        return false;
+    }
+
+    invalidateFrameGenerationRefresh();
+
+    const PromotionParams kPromotionParams = {
+            .toggleIdleTimer =
+                    !FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()};
+
+    demotePacesetterDisplay(kPromotionParams);
+    promotePacesetterDisplay(*pacesetterId, kPromotionParams);
+
+    // Cancel the pending refresh rate change, if any, before updating the phase configuration.
+    mVsyncModulator->cancelRefreshRateChange();
+
+    {
+        std::scoped_lock lock{mVsyncConfigLock};
+        mVsyncConfiguration->reset();
+    }
+
+    updatePhaseConfiguration(*pacesetterId, pacesetterSelectorPtr()->getActiveMode().fps);
+
+    return true;
+}
+
+bool Scheduler::forcePacesetterDisplay(PhysicalDisplayId pacesetterId) {
+    {
+        std::scoped_lock lock(mDisplayLock);
+        mForcedPacesetterDisplayId = pacesetterId;
+    }
+    return designatePacesetterDisplay();
+}
+
+PhysicalDisplayId Scheduler::selectPacesetterDisplay(
+        std::optional<PhysicalDisplayId> desiredPacesetterId) const {
+    std::scoped_lock lock(mDisplayLock);
+    return selectPacesetterDisplayLocked(desiredPacesetterId);
+}
+
+PhysicalDisplayId Scheduler::selectPacesetterDisplayLocked(
+        std::optional<PhysicalDisplayId> desiredPacesetterId) const {
+    if (mForcedPacesetterDisplayId.has_value()) {
+        return *mForcedPacesetterDisplayId;
+    }
+
+    if (desiredPacesetterId.has_value()) {
+        return *desiredPacesetterId;
+    }
+
+    // The first display should be the new pacesetter if none of the displays are powered on.
+    const auto& [firstDisplayId, firstDisplay] = *mDisplays.begin();
+    PhysicalDisplayId newPacesetterId = firstDisplayId;
+    // Only assigning the actual refresh rate if the first display is powered on ensures that any
+    // other powered-on display will take over the new pacesetter designation regardless of its
+    // refresh rate.
+    Fps newPacesetterVsyncRate = Fps::fromValue(0);
+    if (firstDisplay.powerMode == hal::PowerMode::ON) {
+        newPacesetterVsyncRate = firstDisplay.selectorPtr->getActiveMode().modePtr->getVsyncRate();
+    }
+
+    // Attempt to set the fastest powered-on display as the pacesetter.
+    for (const auto& [id, display] : mDisplays) {
+        if (display.powerMode != hal::PowerMode::ON) {
+            continue;
+        }
+
+        const Fps displayVsyncRate = display.selectorPtr->getActiveMode().modePtr->getVsyncRate();
+        if (isStrictlyLess(newPacesetterVsyncRate, displayVsyncRate)) {
+            newPacesetterId = id;
+            newPacesetterVsyncRate = displayVsyncRate;
+        }
+    }
+
+    // If the current pacesetter display is powered on and its refresh rate is not too far off from
+    // the newly selected pacesetter display, prefer to keep the current one to avoid churn.
+    if (const auto pacesetterOpt = pacesetterDisplayLocked()) {
+        const auto& pacesetter = pacesetterOpt->get();
+        if (pacesetter.powerMode == hal::PowerMode::ON) {
+            const Fps currentPacesetterVsyncRate =
+                    pacesetter.selectorPtr->getActiveMode().modePtr->getVsyncRate();
+            const float rateDiff =
+                    newPacesetterVsyncRate.getValue() - currentPacesetterVsyncRate.getValue();
+            constexpr float kRefreshRateEpsilon = 0.1f;
+
+            if (rateDiff < kRefreshRateEpsilon) {
+                newPacesetterId = pacesetter.displayId;
+                newPacesetterVsyncRate = currentPacesetterVsyncRate;
+            }
+        }
+    }
+
+    return newPacesetterId;
+}
+
+bool Scheduler::resetForcedPacesetterDisplay(std::optional<PhysicalDisplayId> pacesetterId) {
+    {
+        std::scoped_lock lock(mDisplayLock);
+        if (!mForcedPacesetterDisplayId.has_value()) {
+            return false;
+        }
+
+        mForcedPacesetterDisplayId.reset();
+    }
+
+    return designatePacesetterDisplay(pacesetterId);
+}
+
+PhysicalDisplayId Scheduler::getPacesetterDisplayId() const {
+    std::scoped_lock lock(mDisplayLock);
+    LOG_ALWAYS_FATAL_IF(!mPacesetterDisplayId, "Missing a pacesetter!");
+    return *mPacesetterDisplayId;
+}
+
+void Scheduler::registerDisplay(PhysicalDisplayId displayId,
+                                ui::DisplayConnectionType connectionType,
+                                RefreshRateSelectorPtr selectorPtr,
+                                std::optional<PhysicalDisplayId> defaultPacesetterId) {
+    auto schedulePtr =
+            std::make_shared<VsyncSchedule>(selectorPtr->getActiveMode().modePtr, mFeatures,
+                                            [this](PhysicalDisplayId id, bool enable) {
+                                                onHardwareVsyncRequest(id, enable);
+                                            });
+
+    registerDisplayInternal(displayId, connectionType, std::move(selectorPtr),
+                            std::move(schedulePtr), defaultPacesetterId);
+}
+
+void Scheduler::registerDisplayInternal(PhysicalDisplayId displayId,
+                                        ui::DisplayConnectionType connectionType,
+                                        RefreshRateSelectorPtr selectorPtr,
+                                        VsyncSchedulePtr schedulePtr,
+                                        std::optional<PhysicalDisplayId> defaultPacesetterId) {
+    const bool isPrimary = (ftl::FakeGuard(mDisplayLock), !mPacesetterDisplayId);
+    if (isPrimary) mPrimaryDisplayId = displayId;
+    invalidateFrameGenerationRefresh();
+
+    // Start the idle timer for the first registered (i.e. primary) display.
+    const PromotionParams promotionParams = {
+            .toggleIdleTimer = isPrimary &&
+                    !FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()};
+
+    demotePacesetterDisplay(promotionParams);
+
+    RefreshRateSelector& selector = *selectorPtr;
+    auto [pacesetterVsyncSchedule, isNew] = [&]() REQUIRES(kMainThreadContext) {
+        std::scoped_lock lock(mDisplayLock);
+        const bool isNew = mDisplays
+                                   .emplace_or_replace(displayId, displayId, connectionType,
+                                                       std::move(selectorPtr),
+                                                       std::move(schedulePtr), mFeatures)
+                                   .second;
+
+        return std::make_pair(promotePacesetterDisplayLocked(defaultPacesetterId, promotionParams),
+                              isNew);
+    }();
+
+    if (isNew && FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()) {
+        initializeIdleTimer(displayId);
+        selector.startIdleTimer();
+        startPowerTimer(displayId);
+    }
+
+    applyNewVsyncSchedule(std::move(pacesetterVsyncSchedule));
+
+    // Disable hardware VSYNC if the registration is new, as opposed to a renewal.
+    if (isNew) {
+        onHardwareVsyncRequest(displayId, false);
+    }
+
+    dispatchHotplug(displayId, Hotplug::Connected);
+}
+
+void Scheduler::unregisterDisplay(PhysicalDisplayId displayId,
+                                  std::optional<PhysicalDisplayId> defaultPacesetterId) {
+    LOG_ALWAYS_FATAL_IF(displayId == defaultPacesetterId,
+                        "Cannot unregister the front internal display!");
+
+    invalidateFrameGenerationRefresh();
+
+    dispatchHotplug(displayId, Hotplug::Disconnected);
+
+    const PromotionParams kPromotionParams = {
+            .toggleIdleTimer =
+                    !FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()};
+    demotePacesetterDisplay(kPromotionParams);
+
+    std::shared_ptr<VsyncSchedule> pacesetterVsyncSchedule;
+    {
+        std::scoped_lock lock(mDisplayLock);
+
+        if (FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()) {
+            mDisplays.get(displayId).transform(
+                    ftl::unit_fn([](Display& display) { display.selectorPtr->stopIdleTimer(); }));
+        }
+
+        mDisplays.erase(displayId);
+
+        // Do not allow removing the final display. Code in the scheduler expects
+        // there to be at least one display. (This may be relaxed in the future with
+        // headless virtual display.)
+        LOG_ALWAYS_FATAL_IF(mDisplays.empty(), "Cannot unregister all displays!");
+
+        if (mForcedPacesetterDisplayId == displayId) {
+            mForcedPacesetterDisplayId.reset();
+        }
+
+        pacesetterVsyncSchedule =
+                promotePacesetterDisplayLocked(defaultPacesetterId, kPromotionParams);
+    }
+    applyNewVsyncSchedule(std::move(pacesetterVsyncSchedule));
+
+    {
+        std::scoped_lock lock(mPolicyLock);
+        mPolicy.idleTimers.erase(displayId);
+        mPolicy.modeOpt.erase(displayId);
+        mPolicy.emittedModeOpt.erase(displayId);
+
+        mPolicy.displayPowerTimers.erase(displayId);
+        mPolicy.displayPowerModes.erase(displayId);
+
+        mDisplayPowerTimers.erase(displayId);
+    }
+}
+
+void Scheduler::run() {
+    while (true) {
+        waitMessage();
+    }
+}
+
+void Scheduler::onFrameSignal(ICompositor& compositor, VsyncId vsyncId,
+                              TimePoint expectedVsyncTime) {
+    const auto debugPresentDelay = mDebugPresentDelay.load();
+    mDebugPresentDelay.store(std::nullopt);
+
+    const FrameTargeter::BeginFrameArgs beginFrameArgs =
+            {.frameBeginTime = mClock->now(),
+             .vsyncId = vsyncId,
+             .expectedVsyncTime = expectedVsyncTime,
+             .sfWorkDuration = mVsyncModulator->getVsyncConfig().sfWorkDuration,
+             .hwcMinWorkDuration = getCurrentVsyncConfigs().hwcMinWorkDuration,
+             .debugPresentTimeDelay = debugPresentDelay};
+
+    ftl::NonNull<const Display*> pacesetterPtr = pacesetterPtrLocked();
+    pacesetterPtr->targeterPtr->beginFrame(beginFrameArgs, *pacesetterPtr->schedulePtr);
+
+    ui::PhysicalDisplayVector<PhysicalDisplayId> presentableDisplays = {pacesetterPtr->displayId};
+    {
+        FrameTargets targets;
+        targets.try_emplace(pacesetterPtr->displayId, &pacesetterPtr->targeterPtr->target());
+
+        const bool followerDisplayBackpressure =
+                FlagManager::getInstance().follower_display_backpressure();
+        if (!followerDisplayBackpressure) {
+            expectedVsyncTime = pacesetterPtr->targeterPtr->target().expectedPresentTime();
+        }
+
+        for (const auto& [id, display] : mDisplays) {
+            if (id == pacesetterPtr->displayId) continue;
+
+            auto followerBeginFrameArgs = beginFrameArgs;
+            const TimePoint nextFollowerVsync =
+                    display.schedulePtr->vsyncDeadlineAfter(expectedVsyncTime);
+            followerBeginFrameArgs.expectedVsyncTime = nextFollowerVsync;
+
+            FrameTargeter& targeter = *display.targeterPtr;
+            if (followerDisplayBackpressure) {
+                const size_t pendingFenceCount =
+                        targeter.countPresentFencesPendingAt(beginFrameArgs.frameBeginTime);
+                const TimePoint nextFollowerVsync =
+                        display.schedulePtr->vsyncDeadlineAfter(beginFrameArgs.frameBeginTime);
+                const bool isNextFollowerVsyncBeforeNextPacesetterVsync =
+                        nextFollowerVsync < expectedVsyncTime;
+                if (pendingFenceCount > 0 &&
+                    // Tolerate the temporary lockup caused by backpressure if there's one pending
+                    // present, and the vsync is anticipated to happen before the next pacesetter
+                    // vsync, as it will resolve itself before the next pacesetter present.
+                    !(pendingFenceCount == 1 && isNextFollowerVsyncBeforeNextPacesetterVsync)) {
+                    SFTRACE_FORMAT_INSTANT("Avoiding backpressure for follower display %lu",
+                                           id.value);
+                    continue;
+                }
+            }
+
+            targeter.beginFrame(followerBeginFrameArgs, *display.schedulePtr);
+            targets.try_emplace(id, &targeter.target());
+            presentableDisplays.push_back(id);
+        }
+
+        if (!compositor.commit(pacesetterPtr->displayId, targets)) {
+            compositor.sendNotifyExpectedPresentHint(pacesetterPtr->displayId);
+            mSchedulerCallback.onCommitNotComposited();
+            return;
+        }
+    }
+
+    // The pacesetter may have changed or been registered anew during commit.
+    pacesetterPtr = pacesetterPtrLocked();
+
+    FrameTargeters targeters;
+    targeters.try_emplace(pacesetterPtr->displayId, pacesetterPtr->targeterPtr.get());
+
+    for (auto& [id, display] : mDisplays) {
+        if (id == pacesetterPtr->displayId) continue;
+        if (!ftl::contains(presentableDisplays, id)) continue;
+
+        FrameTargeter& targeter = *display.targeterPtr;
+        targeters.try_emplace(id, &targeter);
+    }
+
+    if (CC_UNLIKELY(mPacesetterFrameDurationFractionToSkip > 0.f)) {
+        const auto period = pacesetterPtr->targeterPtr->target().expectedFrameDuration();
+        const auto skipDuration = Duration::fromNs(
+                static_cast<nsecs_t>(period.ns() * mPacesetterFrameDurationFractionToSkip));
+        SFTRACE_FORMAT("Injecting jank for %f%% of the frame (%" PRId64 " ns)",
+                       mPacesetterFrameDurationFractionToSkip * 100, skipDuration.ns());
+        std::this_thread::sleep_for(skipDuration);
+        mPacesetterFrameDurationFractionToSkip = 0.f;
+    }
+
+    const auto resultsPerDisplay = compositor.composite(pacesetterPtr->displayId, targeters);
+    compositor.sendNotifyExpectedPresentHint(pacesetterPtr->displayId);
+    compositor.sample();
+
+    for (const auto& [id, targeter] : targeters) {
+        const auto resultOpt = resultsPerDisplay.get(id);
+        LOG_ALWAYS_FATAL_IF(!resultOpt);
+        targeter->endFrame(*resultOpt);
+    }
+}
+
+std::optional<Fps> Scheduler::getFrameRateOverride(uid_t uid) const {
+    const bool supportsFrameRateOverrideByContent =
+            pacesetterSelectorPtr()->supportsAppFrameRateOverrideByContent();
+    return mFrameRateOverrideMappings
+            .getFrameRateOverrideForUid(uid, supportsFrameRateOverrideByContent);
+}
+
+bool Scheduler::isVsyncValid(TimePoint expectedVsyncTime, uid_t uid) const {
+    const auto frameRate = getFrameRateOverride(uid);
+    if (!frameRate.has_value()) {
+        return true;
+    }
+
+    SFTRACE_FORMAT("%s uid: %d frameRate: %s", __func__, uid, to_string(*frameRate).c_str());
+    return getVsyncSchedule()->getTracker().isVSyncInPhase(expectedVsyncTime.ns(), *frameRate);
+}
+
+bool Scheduler::isVsyncInPhase(TimePoint expectedVsyncTime, Fps frameRate) const {
+    return getVsyncSchedule()->getTracker().isVSyncInPhase(expectedVsyncTime.ns(), frameRate);
+}
+
+bool Scheduler::throttleVsync(android::TimePoint expectedPresentTime, uid_t uid) {
+    return !isVsyncValid(expectedPresentTime, uid);
+}
+
+Period Scheduler::getVsyncPeriod(uid_t uid) {
+    const auto [refreshRate, period] = [this] {
+        std::scoped_lock lock(mDisplayLock);
+        const auto pacesetterOpt = pacesetterDisplayLocked();
+        LOG_ALWAYS_FATAL_IF(!pacesetterOpt);
+        const Display& pacesetter = *pacesetterOpt;
+        const FrameRateMode& frameRateMode = pacesetter.selectorPtr->getActiveMode();
+        const auto refreshRate = frameRateMode.fps;
+        const auto displayVsync = frameRateMode.modePtr->getVsyncRate();
+        const auto numPeriod = RefreshRateSelector::getFrameRateDivisor(displayVsync, refreshRate);
+        return std::make_pair(refreshRate, numPeriod * pacesetter.schedulePtr->period());
+    }();
+
+    const Period currentPeriod = period != Period::zero() ? period : refreshRate.getPeriod();
+
+    const auto frameRate = getFrameRateOverride(uid);
+    if (!frameRate.has_value()) {
+        return currentPeriod;
+    }
+
+    const auto divisor = RefreshRateSelector::getFrameRateDivisor(refreshRate, *frameRate);
+    if (divisor <= 1) {
+        return currentPeriod;
+    }
+
+    // TODO(b/299378819): the casting is not needed, but we need a flag as it might change
+    // behaviour.
+    return Period::fromNs(currentPeriod.ns() * divisor);
+}
+void Scheduler::onExpectedPresentTimePosted(TimePoint expectedPresentTime) {
+    const auto frameRateMode = [this] {
+        std::scoped_lock lock(mDisplayLock);
+        const auto pacesetterOpt = pacesetterDisplayLocked();
+        const Display& pacesetter = *pacesetterOpt;
+        return pacesetter.selectorPtr->getActiveMode();
+    }();
+
+    if (frameRateMode.modePtr->getVrrConfig()) {
+        mSchedulerCallback.onExpectedPresentTimePosted(expectedPresentTime, frameRateMode.modePtr,
+                                                       frameRateMode.fps);
+    }
+}
+
+void Scheduler::createEventThread(Cycle cycle, TokenManager* tokenManager,
+                                  std::chrono::nanoseconds workDuration,
+                                  std::chrono::nanoseconds readyDuration) {
+    auto eventThread =
+            std::make_unique<android::impl::EventThread>(cycle == Cycle::Render ? "app" : "appSf",
+                                                         getVsyncSchedule(), tokenManager, *this,
+                                                         workDuration, readyDuration);
+
+    if (cycle == Cycle::Render) {
+        mRenderEventThread = std::move(eventThread);
+    } else {
+        mLastCompositeEventThread = std::move(eventThread);
+    }
+}
+
+sp<IDisplayEventConnection> Scheduler::createDisplayEventConnection(
+        Cycle cycle, EventRegistrationFlags eventRegistration, const sp<IBinder>& layerHandle) {
+    const auto connection = eventThreadFor(cycle).createEventConnection(eventRegistration);
+    const auto layerId = static_cast<int32_t>(LayerHandle::getLayerId(layerHandle));
+
+    if (layerId != static_cast<int32_t>(UNASSIGNED_LAYER_ID)) {
+        // TODO(b/290409668): Moving the choreographer attachment to be a transaction that will be
+        // processed on the main thread.
+        mSchedulerCallback.onChoreographerAttached();
+
+        std::scoped_lock lock(mChoreographerLock);
+        const auto [iter, emplaced] =
+                mAttachedChoreographers.emplace(layerId,
+                                                AttachedChoreographers{Fps(), {connection}});
+        if (!emplaced) {
+            iter->second.connections.emplace(connection);
+            connection->frameRate = iter->second.frameRate;
+        }
+    }
+    return connection;
+}
+
+void Scheduler::dispatchHotplug(PhysicalDisplayId displayId, Hotplug hotplug) {
+    if (hasEventThreads()) {
+        const bool connected = hotplug == Hotplug::Connected;
+        eventThreadFor(Cycle::Render).onHotplugReceived(displayId, connected);
+        eventThreadFor(Cycle::LastComposite).onHotplugReceived(displayId, connected);
+    }
+}
+
+void Scheduler::dispatchHotplugError(int32_t errorCode) {
+    if (hasEventThreads()) {
+        eventThreadFor(Cycle::Render).onHotplugConnectionError(errorCode);
+        eventThreadFor(Cycle::LastComposite).onHotplugConnectionError(errorCode);
+    }
+}
+
+void Scheduler::enableSyntheticVsync(bool enable) {
+    eventThreadFor(Cycle::Render).enableSyntheticVsync(enable);
+}
+
+void Scheduler::omitVsyncDispatching(bool omitted) {
+    eventThreadFor(Cycle::Render).omitVsyncDispatching(omitted);
+    // Note: If we don't couple Cycle::LastComposite event thread, there is a black screen
+    // after boot. This is most likely sysui or system_server dependency on sf instance
+    // Choreographer
+    eventThreadFor(Cycle::LastComposite).omitVsyncDispatching(omitted);
+}
+
+std::pair<FrameRateMode, std::vector<FrameRateOverride>> Scheduler::getFrameRateOverrides() {
+    const auto [activeMode, supportsFrameRateOverrideByContent] = [this] {
+        std::scoped_lock lock(mDisplayLock);
+        const auto pacesetterOpt = pacesetterDisplayLocked();
+        LOG_ALWAYS_FATAL_IF(!pacesetterOpt);
+        const Display& pacesetter = *pacesetterOpt;
+        return std::make_pair(pacesetter.selectorPtr->getActiveMode(),
+                              pacesetter.selectorPtr->supportsAppFrameRateOverrideByContent());
+    }();
+
+    return {activeMode,
+            mFrameRateOverrideMappings.getAllFrameRateOverrides(
+                    supportsFrameRateOverrideByContent)};
+}
+
+void Scheduler::onFrameRateOverridesChanged() {
+    const PhysicalDisplayId pacesetterId = [this] {
+        std::scoped_lock lock(mDisplayLock);
+        return FTL_FAKE_GUARD(kMainThreadContext, *mPacesetterDisplayId);
+    }();
+    auto [pacesetterMode, overrides] = getFrameRateOverrides();
+
+    const auto vsyncConfigSet = getVsyncConfigsForRefreshRate(pacesetterMode.fps);
+    eventThreadFor(Cycle::Render)
+            .onModeAndFrameRateOverridesChanged(pacesetterId, pacesetterMode, std::move(overrides),
+                                                pacesetterSelectorPtr()->getSupportedFrameRates(),
+                                                vsyncConfigSet);
+}
+
+void Scheduler::onHdcpLevelsChanged(Cycle cycle, PhysicalDisplayId displayId,
+                                    int32_t connectedLevel, int32_t maxLevel) {
+    eventThreadFor(cycle).onHdcpLevelsChanged(displayId, connectedLevel, maxLevel);
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-value" // b/369277774
+bool Scheduler::updatePolicyContentRequirements(PhysicalDisplayId displayId,
+                                                const FrameRateMode& mode,
+                                                bool clearContentRequirements) {
+    const bool isPacesetter =
+            FTL_FAKE_GUARD(kMainThreadContext,
+                           (std::scoped_lock(mDisplayLock), displayId == mPacesetterDisplayId));
+
+    const bool followerArbitraryRefreshRate =
+            FlagManager::getInstance().follower_arbitrary_refresh_rate_selection();
+    if (isPacesetter || followerArbitraryRefreshRate) {
+        std::lock_guard<std::mutex> lock(mPolicyLock);
+        mPolicy.emittedModeOpt[displayId] = mode;
+
+        // A mode change normally invalidates the cached content selection. During the panel
+        // vote, keep the ordinary requirements for followers and for an immediate release.
+        // The layer summary is still sampled on every commit.
+        if (clearContentRequirements && !mPolicy.frameGenerationRefresh) {
+            mPolicy.contentRequirements.clear();
+        }
+    }
+    return isPacesetter;
+}
+#pragma clang diagnostic pop
+
+bool Scheduler::onDisplayModeChanged(PhysicalDisplayId displayId, const FrameRateMode& mode,
+                                     bool clearContentRequirements) {
+    updatePolicyContentRequirements(displayId, mode, clearContentRequirements);
+    return onDisplayModeAndFrameRateOverridesChanged(displayId, mode, clearContentRequirements);
+}
+
+bool Scheduler::onDisplayModeAndFrameRateOverridesChanged(PhysicalDisplayId displayId,
+                                                          const FrameRateMode& mode,
+                                                          bool clearContentRequirements) {
+    const bool isPacesetter =
+            updatePolicyContentRequirements(displayId, mode, clearContentRequirements);
+    if (hasEventThreads()) {
+        const PhysicalDisplayId pacesetterId = [this] {
+            std::scoped_lock lock(mDisplayLock);
+            return FTL_FAKE_GUARD(kMainThreadContext, *mPacesetterDisplayId);
+        }();
+        const auto vsyncConfigSet = getVsyncConfigsForRefreshRate(mode.fps);
+        const auto [pacesetterMode, overrides] = getFrameRateOverrides();
+        eventThreadFor(Cycle::Render)
+                .onModeAndFrameRateOverridesChanged(pacesetterId, mode, overrides,
+                                                    pacesetterSelectorPtr()
+                                                            ->getSupportedFrameRates(),
+                                                    vsyncConfigSet);
+    }
+
+    return isPacesetter;
+}
+
+void Scheduler::onDisplayModeRejected(PhysicalDisplayId displayId, DisplayModeId modeId) {
+    if (hasEventThreads()) {
+        eventThreadFor(Cycle::Render).onModeRejected(displayId, modeId);
+    }
+}
+
+void Scheduler::emitPacesetterModeChangeIfNeeded() {
+    const PhysicalDisplayId pacesetterId = getPacesetterDisplayId();
+    if (!mPolicy.modeOpt[pacesetterId] || !mPolicy.emittedModeOpt[pacesetterId]) {
+        ALOGW("No mode change to emit");
+        return;
+    }
+
+    const auto& mode = *mPolicy.modeOpt[pacesetterId];
+
+    if (mode != pacesetterSelectorPtr()->getActiveMode()) {
+        // A mode change is pending. The event will be emitted when the mode becomes active.
+        return;
+    }
+
+    if (mode == *mPolicy.emittedModeOpt[pacesetterId]) {
+        // The event was already emitted.
+        return;
+    }
+
+    mPolicy.emittedModeOpt[pacesetterId] = mode;
+
+    if (hasEventThreads()) {
+        const auto vsyncConfigSet = getVsyncConfigsForRefreshRate(mode.fps);
+        const auto [pacesetterMode, overrides] = getFrameRateOverrides();
+        eventThreadFor(Cycle::Render)
+                .onModeAndFrameRateOverridesChanged(mode.modePtr->getPhysicalDisplayId(), mode,
+                                                    overrides,
+                                                    pacesetterSelectorPtr()
+                                                            ->getSupportedFrameRates(),
+                                                    vsyncConfigSet);
+    }
+}
+
+void Scheduler::dump(Cycle cycle, std::string& result) const {
+    eventThreadFor(cycle).dump(result);
+}
+
+void Scheduler::setDuration(Cycle cycle, std::chrono::nanoseconds workDuration,
+                            std::chrono::nanoseconds readyDuration) {
+    if (hasEventThreads()) {
+        eventThreadFor(cycle).setDuration(workDuration, readyDuration);
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-value" // b/369277774
+void Scheduler::updatePhaseConfiguration(PhysicalDisplayId displayId, Fps refreshRate) {
+    const bool isPacesetter =
+            FTL_FAKE_GUARD(kMainThreadContext,
+                           (std::scoped_lock(mDisplayLock), displayId == mPacesetterDisplayId));
+    if (!isPacesetter) return;
+
+    mRefreshRateStats->setRefreshRate(refreshRate);
+    const auto currentConfigs = [=, this] {
+        std::scoped_lock lock{mVsyncConfigLock};
+        mVsyncConfiguration->setRefreshRateFps(refreshRate);
+        return mVsyncConfiguration->getCurrentConfigs();
+    }();
+    setVsyncConfig(mVsyncModulator->setVsyncConfigSet(currentConfigs), refreshRate.getPeriod());
+}
+#pragma clang diagnostic pop
+
+void Scheduler::reloadPhaseConfiguration(const FrameRateMode& mode, Duration minSfDuration,
+                                         Duration maxSfDuration, Duration appDuration) {
+    const auto currentConfigs = [=, this] {
+        std::scoped_lock lock{mVsyncConfigLock};
+        mVsyncConfiguration = std::make_unique<impl::WorkDuration>(mode.fps, minSfDuration,
+                                                                   maxSfDuration, appDuration);
+        return mVsyncConfiguration->getCurrentConfigs();
+    }();
+    setVsyncConfig(mVsyncModulator->setVsyncConfigSet(currentConfigs), mode.fps.getPeriod());
+    onDisplayModeAndFrameRateOverridesChanged(mode.modePtr->getPhysicalDisplayId(), mode,
+                                              /*clearContentRequirements*/ false);
+}
+
+void Scheduler::setActiveDisplayPowerModeForRefreshRateStats(hal::PowerMode powerMode) {
+    mRefreshRateStats->setPowerMode(powerMode);
+}
+
+void Scheduler::setVsyncConfig(const VsyncConfig& config, Period vsyncPeriod) {
+    setDuration(Cycle::Render,
+                /* workDuration */ config.appWorkDuration,
+                /* readyDuration */ config.sfWorkDuration);
+    setDuration(Cycle::LastComposite,
+                /* workDuration */ vsyncPeriod,
+                /* readyDuration */ config.sfWorkDuration);
+    setDuration(config.sfWorkDuration);
+}
+
+void Scheduler::enableHardwareVsync(PhysicalDisplayId id) {
+    auto schedule = getVsyncSchedule(id);
+    LOG_ALWAYS_FATAL_IF(!schedule);
+    schedule->enableHardwareVsync();
+}
+
+void Scheduler::disableHardwareVsync(PhysicalDisplayId id, bool disallow) {
+    auto schedule = getVsyncSchedule(id);
+    LOG_ALWAYS_FATAL_IF(!schedule);
+    schedule->disableHardwareVsync(disallow);
+}
+
+void Scheduler::resyncAllToHardwareVsync(bool allowToEnable) {
+    SFTRACE_CALL();
+    std::scoped_lock lock(mDisplayLock);
+    ftl::FakeGuard guard(kMainThreadContext);
+
+    for (const auto& [id, display] : mDisplays) {
+        if (display.powerMode != hal::PowerMode::OFF) {
+            resyncToHardwareVsyncLocked(id, allowToEnable);
+        }
+    }
+}
+
+void Scheduler::resyncToHardwareVsyncLocked(PhysicalDisplayId id, bool allowToEnable,
+                                            DisplayModePtr modePtr) {
+    const auto displayOpt = mDisplays.get(id);
+    if (!displayOpt) {
+        ALOGW("%s: Invalid display %s!", __func__, to_string(id).c_str());
+        return;
+    }
+    const Display& display = *displayOpt;
+
+    if (display.schedulePtr->isHardwareVsyncAllowed(allowToEnable)) {
+        if (!modePtr) {
+            modePtr = display.selectorPtr->getActiveMode().modePtr.get();
+        }
+        if (modePtr->getVsyncRate().isValid()) {
+            constexpr bool kForce = false;
+            display.schedulePtr->onDisplayModeChanged(ftl::as_non_null(modePtr), kForce);
+        }
+    }
+}
+
+void Scheduler::onHardwareVsyncRequest(PhysicalDisplayId id, bool enabled) {
+    static const auto& whence = __func__;
+    SFTRACE_NAME(ftl::Concat(whence, ' ', id.value, ' ', enabled).c_str());
+
+    // On main thread to serialize reads/writes of pending hardware VSYNC state.
+    static_cast<void>(
+            schedule([=, this]() FTL_FAKE_GUARD(mDisplayLock) FTL_FAKE_GUARD(kMainThreadContext) {
+                SFTRACE_NAME(ftl::Concat(whence, ' ', id.value, ' ', enabled).c_str());
+
+                if (const auto displayOpt = mDisplays.get(id)) {
+                    auto& display = displayOpt->get();
+                    display.schedulePtr->setPendingHardwareVsyncState(enabled);
+
+                    if (display.powerMode != hal::PowerMode::OFF) {
+                        mSchedulerCallback.requestHardwareVsync(id, enabled);
+                    }
+                }
+            }));
+}
+
+void Scheduler::setRenderRate(PhysicalDisplayId id, Fps renderFrameRate, bool applyImmediately) {
+    std::scoped_lock lock(mDisplayLock);
+    ftl::FakeGuard guard(kMainThreadContext);
+
+    const auto displayOpt = mDisplays.get(id);
+    if (!displayOpt) {
+        ALOGW("%s: Invalid display %s!", __func__, to_string(id).c_str());
+        return;
+    }
+    const Display& display = *displayOpt;
+    const auto mode = display.selectorPtr->getActiveMode();
+
+    using fps_approx_ops::operator!=;
+    LOG_ALWAYS_FATAL_IF(renderFrameRate != mode.fps,
+                        "Mismatch in render frame rates. Selector: %s, Scheduler: %s, Display: "
+                        "%" PRIu64,
+                        to_string(mode.fps).c_str(), to_string(renderFrameRate).c_str(), id.value);
+
+    ALOGV("%s %s (%s)", __func__, to_string(mode.fps).c_str(),
+          to_string(mode.modePtr->getVsyncRate()).c_str());
+    std::vector<FrameRateOverride> overrides = mFrameRateOverrideMappings.getAllFrameRateOverrides(
+            display.selectorPtr->supportsAppFrameRateOverrideByContent());
+    display.schedulePtr->getTracker().setRenderRate(renderFrameRate, applyImmediately, overrides);
+}
+
+Fps Scheduler::getNextFrameInterval(PhysicalDisplayId id,
+                                    TimePoint currentExpectedPresentTime) const {
+    std::scoped_lock lock(mDisplayLock);
+    ftl::FakeGuard guard(kMainThreadContext);
+
+    const auto displayOpt = mDisplays.get(id);
+    if (!displayOpt) {
+        ALOGW("%s: Invalid display %s!", __func__, to_string(id).c_str());
+        return Fps{};
+    }
+    const Display& display = *displayOpt;
+    const Duration threshold =
+            display.selectorPtr->getActiveMode().modePtr->getVsyncRate().getPeriod() / 2;
+    const TimePoint nextVsyncTime =
+            display.schedulePtr->vsyncDeadlineAfter(currentExpectedPresentTime + threshold,
+                                                    currentExpectedPresentTime);
+    const Duration frameInterval = nextVsyncTime - currentExpectedPresentTime;
+    return Fps::fromPeriodNsecs(frameInterval.ns());
+}
+
+void Scheduler::resync(ResyncCaller caller) {
+    static constexpr nsecs_t kRequestNextVsyncIgnoreDelay = ms2ns(750);
+
+    const nsecs_t now = systemTime();
+    const nsecs_t last = mLastResyncTime.exchange(now);
+
+    const auto ignoreDelay = caller == ResyncCaller::Transaction
+            ? VSyncTracker::kPredictorThreshold.ns()
+            : kRequestNextVsyncIgnoreDelay;
+
+    if (now - last > ignoreDelay) {
+        resyncAllToHardwareVsync(false /* allowToEnable */);
+    }
+}
+
+bool Scheduler::addResyncSample(PhysicalDisplayId id, nsecs_t timestamp,
+                                std::optional<nsecs_t> hwcVsyncPeriodIn) {
+    const auto hwcVsyncPeriod = ftl::Optional(hwcVsyncPeriodIn).transform([](nsecs_t nanos) {
+        return Period::fromNs(nanos);
+    });
+    auto schedule = getVsyncSchedule(id);
+    if (!schedule) {
+        ALOGW("%s: Invalid display %s!", __func__, to_string(id).c_str());
+        return false;
+    }
+    return schedule->addResyncSample(TimePoint::fromNs(timestamp), hwcVsyncPeriod);
+}
+
+void Scheduler::addPresentFence(PhysicalDisplayId id, std::shared_ptr<FenceTime> fence) {
+    SFTRACE_NAME(ftl::Concat(__func__, ' ', id.value).c_str());
+    const auto scheduleOpt =
+            (ftl::FakeGuard(mDisplayLock), mDisplays.get(id)).and_then([](const Display& display) {
+                return display.powerMode == hal::PowerMode::OFF
+                        ? std::nullopt
+                        : std::make_optional(display.schedulePtr);
+            });
+
+    if (!scheduleOpt) return;
+    const auto& schedule = scheduleOpt->get();
+
+    const bool needMoreSignals = schedule->getController().addPresentFence(std::move(fence));
+    if (needMoreSignals) {
+        schedule->enableHardwareVsync();
+    } else {
+        constexpr bool kDisallow = false;
+        schedule->disableHardwareVsync(kDisallow);
+    }
+}
+
+void Scheduler::registerLayer(Layer* layer, FrameRateCompatibility frameRateCompatibility) {
+    // If the content detection feature is off, we still keep the layer history,
+    // since we use it for other features (like Frame Rate API), so layers
+    // still need to be registered.
+    mLayerHistory.registerLayer(layer, mFeatures.test(Feature::kContentDetection),
+                                frameRateCompatibility);
+}
+
+void Scheduler::deregisterLayer(Layer* layer) {
+    mLayerHistory.deregisterLayer(layer);
+}
+
+void Scheduler::onLayerDestroyed(Layer* layer) {
+    std::scoped_lock lock(mChoreographerLock);
+    mAttachedChoreographers.erase(layer->getSequence());
+}
+
+void Scheduler::recordLayerHistory(int32_t id, const LayerProps& layerProps, nsecs_t presentTime,
+                                   nsecs_t now, LayerHistory::LayerUpdateType updateType) {
+    if (pacesetterSelectorPtr()->canSwitch()) {
+        mLayerHistory.record(id, layerProps, presentTime, now, updateType);
+    }
+}
+
+void Scheduler::setModeChangePending(PhysicalDisplayId displayId, bool pending) {
+    if (!FlagManager::getInstance().pacesetter_selection()) {
+        mLayerHistory.setModeChangePending(pending);
+        return;
+    }
+
+    std::scoped_lock lock(mDisplayLock);
+    ftl::FakeGuard guard(kMainThreadContext);
+    const auto displayOpt = mDisplays.get(displayId);
+    if (!displayOpt) {
+        ALOGW("%s: Invalid display %s!", __func__, to_string(displayId).c_str());
+        return;
+    }
+    displayOpt->get().isModeChangePending = pending;
+
+    mLayerHistory.setModeChangePending(
+            std::any_of(mDisplays.cbegin(), mDisplays.cend(),
+                        [](const auto& display) { return display.second.isModeChangePending; }));
+}
+
+void Scheduler::setDefaultFrameRateCompatibility(
+        int32_t id, scheduler::FrameRateCompatibility frameRateCompatibility) {
+    mLayerHistory.setDefaultFrameRateCompatibility(id, frameRateCompatibility,
+                                                   mFeatures.test(Feature::kContentDetection));
+}
+
+void Scheduler::setLayerProperties(int32_t id, const android::scheduler::LayerProps& properties) {
+    mLayerHistory.setLayerProperties(id, properties);
+}
+
+bool Scheduler::canAnySelectorSwitch() const {
+    std::scoped_lock lock(mDisplayLock);
+    ftl::FakeGuard guard(kMainThreadContext);
+
+    for (const auto& [_, display] : mDisplays) {
+        if (display.powerMode != hal::PowerMode::ON) {
+            continue;
+        }
+        if (display.selectorPtr->canSwitch()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Scheduler::chooseRefreshRateForContent(
+        const surfaceflinger::frontend::LayerHierarchy* hierarchy,
+        bool updateAttachedChoreographer) {
+    const bool canSwitch = FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()
+            ? canAnySelectorSwitch()
+            : pacesetterSelectorPtr()->canSwitch();
+
+    if (!canSwitch) {
+        std::scoped_lock lock(mPolicyLock);
+        if (!mFrameGenerationModeDirty) return;
+    }
+
+    SFTRACE_CALL();
+
+    LayerHistory::Summary summary = mLayerHistory.summarize(systemTime());
+    applyPolicy(&Policy::contentRequirements, std::move(summary));
+
+    if (updateAttachedChoreographer) {
+        LOG_ALWAYS_FATAL_IF(!hierarchy);
+
+        // update the attached choreographers after we selected the render rate.
+        const ftl::Optional<FrameRateMode> modeOpt = [&] {
+            std::scoped_lock lock(mPolicyLock);
+            ftl::FakeGuard guard(mDisplayLock);
+            return mPolicy.modeOpt[*mPacesetterDisplayId];
+        }();
+
+        if (modeOpt) {
+            updateAttachedChoreographers(*hierarchy, modeOpt->fps);
+        }
+    }
+}
+
+// TODO: b/430651973 - Reset idle timers on a per-display basis once SF supports per-display damage.
+void Scheduler::resetAllIdleTimers() {
+    std::scoped_lock lock(mDisplayLock);
+    ftl::FakeGuard guard(kMainThreadContext);
+    for (auto& [_, display] : mDisplays) {
+        display.selectorPtr->resetIdleTimer();
+    }
+}
+
+void Scheduler::setFrameGenerationRefresh(bool eligible) {
+    if (eligible) {
+        ftl::FakeGuard guard(mDisplayLock); // Read on the main thread.
+        const auto display = pacesetterDisplayLocked();
+        eligible = display && mPrimaryDisplayId == display->get().displayId &&
+                display->get().connectionType == ui::DisplayConnectionType::Internal &&
+                display->get().powerMode == hal::PowerMode::ON;
+    }
+    // Only the main thread writes this field. Avoid entering applyPolicy on every commit.
+    if (eligible == FTL_FAKE_GUARD(mPolicyLock, mPolicy.frameGenerationRefresh)) return;
+    applyPolicy(&Policy::frameGenerationRefresh, eligible);
+}
+
+void Scheduler::invalidateFrameGenerationRefresh() {
+    {
+        std::scoped_lock lock(mPolicyLock);
+        if (!std::exchange(mPolicy.frameGenerationRefresh, false)) return;
+        ++mFrameGenerationEpoch;
+        mFrameGenerationModeDirty = true;
+    }
+    // Topology and power callbacks may run without SF's state lock. Drop eligibility now and
+    // issue the new mode request during the normal locked selection in the next commit.
+    scheduleFrame();
+}
+
+void Scheduler::onTouchHint() {
+    if (mTouchTimer) {
+        mTouchTimer->reset();
+        pacesetterSelectorPtr()->resetKernelIdleTimer();
+    }
+}
+
+bool Scheduler::setDisplayPowerMode(PhysicalDisplayId id, hal::PowerMode powerMode) {
+    if (id == mPrimaryDisplayId && powerMode != hal::PowerMode::ON) {
+        invalidateFrameGenerationRefresh();
+    }
+    {
+        std::scoped_lock lock(mDisplayLock);
+
+        const auto displayOpt = mDisplays.get(id);
+        LOG_ALWAYS_FATAL_IF(!displayOpt);
+        auto& display = displayOpt->get();
+
+        display.powerMode = powerMode;
+        display.schedulePtr->getController().setDisplayPowerMode(powerMode);
+    }
+
+    bool didPacesetterChange = false;
+    // The power mode needs to be updated before we try to update the pacesetter.
+    if (FlagManager::getInstance().pacesetter_selection()) {
+        didPacesetterChange = designatePacesetterDisplay();
+    }
+
+    const bool isPacesetter = (ftl::FakeGuard(mDisplayLock), mPacesetterDisplayId == id);
+
+    if (isPacesetter || FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()) {
+        {
+            std::scoped_lock lock(mPolicyLock);
+            mPolicy.displayPowerModes.emplace_or_replace(id, powerMode);
+        }
+
+        mDisplayPowerTimers.get(id).transform(
+                ftl::unit_fn([](std::unique_ptr<OneShotTimer>& timer) { timer->reset(); }));
+
+        // Display Power event will boost the refresh rate to performance.
+        // Clear Layer History to get fresh FPS detection
+        mLayerHistory.clear();
+    }
+
+    return didPacesetterChange;
+}
+
+auto Scheduler::getVsyncSchedule(std::optional<PhysicalDisplayId> idOpt) const
+        -> ConstVsyncSchedulePtr {
+    std::scoped_lock lock(mDisplayLock);
+    return getVsyncScheduleLocked(idOpt);
+}
+
+auto Scheduler::getVsyncScheduleLocked(std::optional<PhysicalDisplayId> idOpt) const
+        -> ConstVsyncSchedulePtr {
+    ftl::FakeGuard guard(kMainThreadContext);
+
+    if (!idOpt) {
+        LOG_ALWAYS_FATAL_IF(!mPacesetterDisplayId, "Missing a pacesetter!");
+        idOpt = mPacesetterDisplayId;
+    }
+
+    const auto displayOpt = mDisplays.get(*idOpt);
+    if (!displayOpt) {
+        return nullptr;
+    }
+    return displayOpt->get().schedulePtr;
+}
+
+void Scheduler::kernelIdleTimerCallback(PhysicalDisplayId displayId, TimerState state) {
+    SFTRACE_INT("ExpiredKernelIdleTimer", static_cast<int>(state));
+
+    Fps refreshRate;
+    {
+        std::scoped_lock lock(mDisplayLock);
+        ftl::FakeGuard guard(kMainThreadContext);
+        const auto displayOpt = mDisplays.get(displayId);
+        if (!displayOpt) {
+            ALOGW("%s: Invalid display %s!", __func__, to_string(displayId).c_str());
+            return;
+        }
+
+        // TODO: b/145561154 - Clean up the kernel idle timer implementation and the refresh rate
+        // magic number
+        refreshRate = displayOpt->get().selectorPtr->getActiveMode().modePtr->getPeakFps();
+    }
+
+    constexpr Fps FPS_THRESHOLD_FOR_KERNEL_TIMER = 65_Hz;
+    using namespace fps_approx_ops;
+
+    if (state == TimerState::Reset && refreshRate > FPS_THRESHOLD_FOR_KERNEL_TIMER) {
+        // If we're not in performance mode then the kernel timer shouldn't do
+        // anything, as the refresh rate during DPU power collapse will be the
+        // same.
+        resyncAllToHardwareVsync(true /* allowToEnable */);
+    } else if (state == TimerState::Expired && refreshRate <= FPS_THRESHOLD_FOR_KERNEL_TIMER) {
+        // Disable HW VSYNC if the timer expired, as we don't need it enabled if
+        // we're not pushing frames, and if we're in PERFORMANCE mode then we'll
+        // need to update the VsyncController model anyway.
+        std::scoped_lock lock(mDisplayLock);
+        ftl::FakeGuard guard(kMainThreadContext);
+        for (const auto& [_, display] : mDisplays) {
+            constexpr bool kDisallow = false;
+            display.schedulePtr->disableHardwareVsync(kDisallow);
+        }
+    }
+
+    mSchedulerCallback.kernelTimerChanged(displayId, state == TimerState::Expired);
+}
+
+void Scheduler::idleTimerCallback(PhysicalDisplayId displayId, TimerState state) {
+    applyPolicy(&Policy::idleTimers, state, displayId);
+    SFTRACE_INT("ExpiredIdleTimer", static_cast<int>(state));
+}
+
+void Scheduler::touchTimerCallback(TimerState state) {
+    const TouchState touch = state == TimerState::Reset ? TouchState::Active : TouchState::Inactive;
+    // Touch event will boost the refresh rate to performance.
+    // Clear layer history to get fresh FPS detection.
+    // NOTE: Instead of checking all the layers, we should be checking the layer
+    // that is currently on top. b/142507166 will give us this capability.
+    if (applyPolicy(&Policy::touch, touch).touch) {
+        mLayerHistory.clear();
+    }
+    SFTRACE_INT("TouchState", static_cast<int>(touch));
+}
+
+void Scheduler::displayPowerTimerCallback(PhysicalDisplayId displayId, TimerState state) {
+    applyPolicy(&Policy::displayPowerTimers, state, displayId);
+    SFTRACE_INT("ExpiredDisplayPowerTimer", static_cast<int>(state));
+}
+
+void Scheduler::dump(utils::Dumper& dumper) const {
+    using namespace std::string_view_literals;
+
+    {
+        utils::Dumper::Section section(dumper, "Features"sv);
+
+        for (Feature feature : ftl::enum_range<Feature>()) {
+            if (const auto flagOpt = ftl::flag_name(feature)) {
+                dumper.dump(flagOpt->substr(1), mFeatures.test(feature));
+            }
+        }
+    }
+    {
+        utils::Dumper::Section section(dumper, "Policy"sv);
+        {
+            std::scoped_lock lock(mPolicyLock);
+            dumper.dump("frameGenerationRefresh"sv, mPolicy.frameGenerationRefresh);
+        }
+        {
+            std::scoped_lock lock(mDisplayLock);
+            ftl::FakeGuard guard(kMainThreadContext);
+            dumper.dump("pacesetterDisplayId"sv, mPacesetterDisplayId);
+            dumper.dump("forcedPacesetterDisplayId"sv, mForcedPacesetterDisplayId);
+        }
+        dumper.dump("layerHistory"sv, mLayerHistory.dump());
+        dumper.dump("touchTimer"sv, mTouchTimer.transform(&OneShotTimer::interval));
+    }
+
+    mFrameRateOverrideMappings.dump(dumper);
+    dumper.eol();
+
+    {
+        std::scoped_lock lock{mVsyncConfigLock};
+        mVsyncConfiguration->dump(dumper.out());
+        dumper.eol();
+    }
+
+    mRefreshRateStats->dump(dumper.out());
+    dumper.eol();
+
+    std::scoped_lock lock(mDisplayLock);
+    ftl::FakeGuard guard(kMainThreadContext);
+
+    for (const auto& [id, display] : mDisplays) {
+        const bool isPacesetter = id == mPacesetterDisplayId;
+        utils::Dumper::Section
+                section(dumper,
+                        isPacesetter ? ftl::Concat("Pacesetter Display ", id.value).c_str()
+                                     : ftl::Concat("Follower Display ", id.value).c_str());
+
+        display.selectorPtr->dump(dumper);
+        display.targeterPtr->dump(dumper);
+        dumper.dump("isModeChangePending"sv, display.isModeChangePending);
+        if (FlagManager::getInstance().follower_arbitrary_refresh_rate_selection() ||
+            isPacesetter) {
+            dumper.dump("displayPowerTimer"sv,
+                        mDisplayPowerTimers.get(id).transform(
+                                [](const std::unique_ptr<OneShotTimer>& timer) {
+                                    return timer->interval();
+                                }));
+        }
+        dumper.eol();
+    }
+}
+
+void Scheduler::dumpVsync(std::string& out) const {
+    std::scoped_lock lock(mDisplayLock);
+    ftl::FakeGuard guard(kMainThreadContext);
+    if (mPacesetterDisplayId) {
+        base::StringAppendF(&out, "VsyncSchedule for pacesetter %s:\n",
+                            to_string(*mPacesetterDisplayId).c_str());
+        getVsyncScheduleLocked()->dump(out);
+    }
+    for (auto& [id, display] : mDisplays) {
+        if (id == mPacesetterDisplayId) {
+            continue;
+        }
+        base::StringAppendF(&out, "VsyncSchedule for follower %s:\n", to_string(id).c_str());
+        display.schedulePtr->dump(out);
+    }
+
+    mVsyncModulator->dump(out);
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-value" // b/369277774
+bool Scheduler::updateFrameRateOverrides(GlobalSignals consideredSignals, Fps displayRefreshRate) {
+    std::scoped_lock lock(mPolicyLock);
+    return updateFrameRateOverridesLocked(consideredSignals, displayRefreshRate);
+}
+#pragma clang diagnostic pop
+
+bool Scheduler::updateFrameRateOverridesLocked(GlobalSignals consideredSignals,
+                                               Fps displayRefreshRate) {
+    if (consideredSignals.idle) return false;
+
+    const auto frameRateOverrides =
+            pacesetterSelectorPtr()->getFrameRateOverrides(mPolicy.contentRequirements,
+                                                           displayRefreshRate, consideredSignals);
+
+    // Note that RefreshRateSelector::supportsFrameRateOverrideByContent is checked when querying
+    // the FrameRateOverrideMappings rather than here.
+    return mFrameRateOverrideMappings.updateFrameRateOverridesByContent(frameRateOverrides);
+}
+
+RefreshRateSelector* Scheduler::selectorPtrForLayerStack(ui::LayerStack stack) const {
+    std::scoped_lock lock(mDisplayLock);
+
+    if (FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()) {
+        for (const auto& [_, display] : mDisplays) {
+            RefreshRateSelector* selector = display.selectorPtr.get();
+            if (selector && selector->getLayerFilter().layerStack == stack) {
+                return selector;
+            }
+        }
+    }
+
+    // Fall back to the pacesetter's RefreshRateSelector
+    return pacesetterSelectorPtrLocked().get();
+}
+
+void Scheduler::promotePacesetterDisplay(std::optional<PhysicalDisplayId> pacesetterId,
+                                         PromotionParams params) {
+    std::shared_ptr<VsyncSchedule> pacesetterVsyncSchedule;
+    {
+        std::scoped_lock lock(mDisplayLock);
+        pacesetterVsyncSchedule = promotePacesetterDisplayLocked(pacesetterId, params);
+    }
+
+    applyNewVsyncSchedule(std::move(pacesetterVsyncSchedule));
+}
+
+std::shared_ptr<VsyncSchedule> Scheduler::promotePacesetterDisplayLocked(
+        std::optional<PhysicalDisplayId> pacesetterId, PromotionParams params) {
+    pacesetterId = selectPacesetterDisplayLocked(pacesetterId);
+
+    mPacesetterDisplayId = *pacesetterId;
+
+    ALOGI("Display %s is the pacesetter", to_string(*pacesetterId).c_str());
+
+    std::shared_ptr<VsyncSchedule> newVsyncSchedulePtr;
+    if (const auto pacesetterOpt = pacesetterDisplayLocked()) {
+        const Display& pacesetter = *pacesetterOpt;
+
+        if (params.toggleIdleTimer) {
+            pacesetter.selectorPtr->setIdleTimerCallbacks(
+                    {.platform = {.onReset =
+                                          [this, pacesetterId] {
+                                              idleTimerCallback(*pacesetterId, TimerState::Reset);
+                                          },
+                                  .onExpired =
+                                          [this, pacesetterId] {
+                                              idleTimerCallback(*pacesetterId, TimerState::Expired);
+                                          }},
+                     .kernel = {.onReset =
+                                        [this, pacesetterId] {
+                                            kernelIdleTimerCallback(*pacesetterId,
+                                                                    TimerState::Reset);
+                                        },
+                                .onExpired =
+                                        [this, pacesetterId] {
+                                            kernelIdleTimerCallback(*pacesetterId,
+                                                                    TimerState::Expired);
+                                        }},
+                     .vrr = {.onReset =
+                                     [this, pacesetterId] {
+                                         mSchedulerCallback.vrrDisplayIdle(*pacesetterId, false);
+                                     },
+                             .onExpired =
+                                     [this, pacesetterId] {
+                                         mSchedulerCallback.vrrDisplayIdle(*pacesetterId, true);
+                                     }}});
+
+            pacesetter.selectorPtr->startIdleTimer();
+        }
+
+        newVsyncSchedulePtr = pacesetter.schedulePtr;
+
+        constexpr bool kForce = true;
+        const auto pacesetterActiveModePtr = pacesetter.selectorPtr->getActiveMode().modePtr;
+        newVsyncSchedulePtr->onDisplayModeChanged(pacesetterActiveModePtr, kForce);
+
+        if (FlagManager::getInstance().pacesetter_selection()) {
+            mSchedulerCallback.enableLayerCachingTexturePool(*pacesetterId, true);
+            onPacesetterDisplaySizeChanged(pacesetterActiveModePtr->getResolution());
+        }
+    }
+    return newVsyncSchedulePtr;
+}
+
+void Scheduler::applyNewVsyncSchedule(std::shared_ptr<VsyncSchedule> vsyncSchedule) {
+    onNewVsyncSchedule(vsyncSchedule->getDispatch());
+
+    if (hasEventThreads()) {
+        eventThreadFor(Cycle::Render).onNewVsyncSchedule(vsyncSchedule);
+        eventThreadFor(Cycle::LastComposite).onNewVsyncSchedule(vsyncSchedule);
+    }
+}
+
+void Scheduler::demotePacesetterDisplay(PromotionParams params) {
+    if (params.toggleIdleTimer) {
+        // No need to lock for reads on kMainThreadContext.
+        if (const auto pacesetterPtr =
+                    FTL_FAKE_GUARD(mDisplayLock, pacesetterSelectorPtrLocked())) {
+            pacesetterPtr->stopIdleTimer();
+        }
+    }
+
+    if (FlagManager::getInstance().pacesetter_selection()) {
+        const PhysicalDisplayId pacesetterId = FTL_FAKE_GUARD(mDisplayLock, *mPacesetterDisplayId);
+        mSchedulerCallback.enableLayerCachingTexturePool(pacesetterId, false);
+    }
+
+    // Clear state that depends on the pacesetter's RefreshRateSelector.
+    std::scoped_lock lock(mPolicyLock);
+    if (FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()) {
+        mPolicy.contentRequirements = {};
+        mPolicy.touch = TouchState::Inactive;
+    } else {
+        mPolicy = {};
+    }
+}
+
+void Scheduler::updateAttachedChoreographersFrameRate(
+        const surfaceflinger::frontend::RequestedLayerState& layer, Fps fps) {
+    std::scoped_lock lock(mChoreographerLock);
+
+    const auto layerId = static_cast<int32_t>(layer.id);
+    const auto choreographers = mAttachedChoreographers.find(layerId);
+    if (choreographers == mAttachedChoreographers.end()) {
+        return;
+    }
+
+    auto& layerChoreographers = choreographers->second;
+
+    layerChoreographers.frameRate = fps;
+    SFTRACE_FORMAT_INSTANT("%s: %s for %s", __func__, to_string(fps).c_str(), layer.name.c_str());
+    ALOGV("%s: %s for %s", __func__, to_string(fps).c_str(), layer.name.c_str());
+
+    auto it = layerChoreographers.connections.begin();
+    while (it != layerChoreographers.connections.end()) {
+        sp<EventThreadConnection> choreographerConnection = it->promote();
+        if (choreographerConnection) {
+            choreographerConnection->frameRate = fps;
+            it++;
+        } else {
+            it = choreographers->second.connections.erase(it);
+        }
+    }
+
+    if (layerChoreographers.connections.empty()) {
+        mAttachedChoreographers.erase(choreographers);
+    }
+}
+
+int Scheduler::updateAttachedChoreographersInternal(
+        const surfaceflinger::frontend::LayerHierarchy& layerHierarchy, Fps displayRefreshRate,
+        int parentDivisor) {
+    const char* name = layerHierarchy.getLayer() ? layerHierarchy.getLayer()->name.c_str() : "Root";
+
+    int divisor = 0;
+    if (layerHierarchy.getLayer()) {
+        const auto frameRateCompatibility = layerHierarchy.getLayer()->frameRateCompatibility;
+        const auto frameRate = Fps::fromValue(layerHierarchy.getLayer()->frameRate);
+        ALOGV("%s: %s frameRate %s parentDivisor=%d", __func__, name, to_string(frameRate).c_str(),
+              parentDivisor);
+
+        if (frameRate.isValid()) {
+            if (frameRateCompatibility == ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE ||
+                frameRateCompatibility == ANATIVEWINDOW_FRAME_RATE_EXACT) {
+                // Since this layer wants an exact match, we would only set a frame rate if the
+                // desired rate is a divisor of the display refresh rate.
+                divisor = RefreshRateSelector::getFrameRateDivisor(displayRefreshRate, frameRate);
+            } else if (frameRateCompatibility == ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT) {
+                // find the closest frame rate divisor for the desired frame rate.
+                divisor = static_cast<int>(
+                        std::round(displayRefreshRate.getValue() / frameRate.getValue()));
+            }
+        }
+    }
+
+    // We start by traversing the children, updating their choreographers, and getting back the
+    // aggregated frame rate.
+    int childrenDivisor = 0;
+    for (const auto& [child, _] : layerHierarchy.mChildren) {
+        LOG_ALWAYS_FATAL_IF(child == nullptr || child->getLayer() == nullptr);
+
+        ALOGV("%s: %s traversing child %s", __func__, name, child->getLayer()->name.c_str());
+
+        const int childDivisor =
+                updateAttachedChoreographersInternal(*child, displayRefreshRate, divisor);
+        childrenDivisor = childrenDivisor > 0 ? childrenDivisor : childDivisor;
+        if (childDivisor > 0) {
+            childrenDivisor = std::gcd(childrenDivisor, childDivisor);
+        }
+        ALOGV("%s: %s childrenDivisor=%d", __func__, name, childrenDivisor);
+    }
+
+    ALOGV("%s: %s divisor=%d", __func__, name, divisor);
+
+    // If there is no explicit vote for this layer. Use the children's vote if exists
+    divisor = (divisor == 0) ? childrenDivisor : divisor;
+    ALOGV("%s: %s divisor=%d with children", __func__, name, divisor);
+
+    // If there is no explicit vote for this layer or its children, Use the parent vote if exists
+    divisor = (divisor == 0) ? parentDivisor : divisor;
+    ALOGV("%s: %s divisor=%d with parent", __func__, name, divisor);
+
+    if (layerHierarchy.getLayer()) {
+        Fps fps = divisor > 1 ? displayRefreshRate / (unsigned int)divisor : Fps();
+        updateAttachedChoreographersFrameRate(*layerHierarchy.getLayer(), fps);
+    }
+
+    return divisor;
+}
+
+void Scheduler::updateAttachedChoreographers(
+        const surfaceflinger::frontend::LayerHierarchy& layerHierarchy, Fps displayRefreshRate) {
+    SFTRACE_CALL();
+    updateAttachedChoreographersInternal(layerHierarchy, displayRefreshRate, 0);
+}
+
+template <typename S, typename T>
+auto Scheduler::applyPolicy(S Policy::* statePtr, T&& newState,
+                            std::optional<PhysicalDisplayId> displayId) -> GlobalSignals {
+    SFTRACE_CALL();
+    std::vector<display::DisplayModeRequest> modeRequests;
+    std::vector<display::DisplayModeRequest> emitModeChangedEvents;
+    GlobalSignals consideredSignals;
+
+    bool refreshRateChanged = false;
+    uint64_t frameGenerationEpoch;
+    ftl::Optional<FrameRateMode> modeOpt;
+
+    {
+        std::scoped_lock lock(mPolicyLock);
+
+        // Only the content selection on the main thread consumes a pending reconciliation.
+        const bool forceSelection = std::is_same_v<S, LayerHistory::Summary> &&
+                std::exchange(mFrameGenerationModeDirty, false);
+        const bool previousVote = mPolicy.frameGenerationRefresh;
+
+        if constexpr (ftl::is_small_map<S>()) {
+            auto& currentStateMap = mPolicy.*statePtr;
+            auto currentState = currentStateMap.get(*displayId);
+            if (currentState == newState) return {};
+            currentStateMap.emplace_or_replace(*displayId, std::forward<T>(newState));
+        } else {
+            auto& currentState = mPolicy.*statePtr;
+            if (currentState == newState && !forceSelection) return {};
+            currentState = std::forward<T>(newState);
+        }
+        if (previousVote != mPolicy.frameGenerationRefresh) ++mFrameGenerationEpoch;
+        frameGenerationEpoch = mFrameGenerationEpoch;
+
+        DisplayModeChoiceMap modeChoices;
+        {
+            std::scoped_lock lock(mDisplayLock);
+            ftl::FakeGuard guard(kMainThreadContext);
+
+            modeChoices = chooseDisplayModes();
+
+            std::tie(modeOpt, consideredSignals) =
+                    modeChoices.get(*mPacesetterDisplayId)
+                            .transform([](const DisplayModeChoice& choice) {
+                                return std::make_pair(choice.mode, choice.consideredSignals);
+                            })
+                            .value();
+        }
+
+        modeRequests.reserve(modeChoices.size());
+        emitModeChangedEvents.reserve(modeChoices.size());
+        for (auto& [id, choice] : modeChoices) {
+            modeRequests.emplace_back(display::DisplayModeRequest{.mode = choice.mode});
+            emitModeChangedEvents.emplace_back(
+                    display::DisplayModeRequest{.mode = choice.mode,
+                                                .emitEvent = choice.consideredSignals
+                                                                     .shouldEmitEvent()});
+        }
+
+        const bool followerRefreshRateSelection =
+                FlagManager::getInstance().follower_arbitrary_refresh_rate_selection();
+        bool anyChosenModeDiffers = forceSelection;
+        bool chosenModeDiffersForPacesetter = false;
+        {
+            std::scoped_lock lock(mDisplayLock);
+            ftl::FakeGuard guard(kMainThreadContext);
+            for (const auto& [id, display] : mDisplays) {
+                const auto choiceOpt = modeChoices.get(id);
+                if (id != *mPacesetterDisplayId && !followerRefreshRateSelection) {
+                    continue;
+                }
+                if (!choiceOpt) {
+                    continue;
+                }
+
+                const bool chosenModeDiffers = (mPolicy.modeOpt[id] != choiceOpt->get().mode);
+                anyChosenModeDiffers |= chosenModeDiffers;
+                if (id == *mPacesetterDisplayId) {
+                    chosenModeDiffersForPacesetter = chosenModeDiffers;
+                }
+            }
+        }
+
+        if (anyChosenModeDiffers) {
+            refreshRateChanged = true;
+
+            std::scoped_lock lock(mDisplayLock);
+            ftl::FakeGuard guard(kMainThreadContext);
+            for (const auto& [id, display] : mDisplays) {
+                if (id != *mPacesetterDisplayId && !followerRefreshRateSelection) {
+                    continue;
+                }
+                if (const auto choiceOpt = modeChoices.get(id)) {
+                    mPolicy.modeOpt[id] = choiceOpt->get().mode;
+                }
+            }
+        }
+
+        if (!chosenModeDiffersForPacesetter && consideredSignals.shouldEmitEvent()) {
+            // The mode did not change, but we may need to emit if DisplayModeRequest::emitEvent was
+            // previously false.
+            emitPacesetterModeChangeIfNeeded();
+        }
+    }
+    if (refreshRateChanged) {
+        mSchedulerCallback.requestDisplayModes(std::move(modeRequests));
+        // A timer thread may have waited on SF's state lock with an older request while the
+        // main thread entered or left the eligible foreground. Re-issue the current choice so
+        // that an already-dispatched request cannot leave a stale mode on the panel.
+        const bool stale = [&] {
+            std::scoped_lock lock(mPolicyLock);
+            if (frameGenerationEpoch == mFrameGenerationEpoch) return false;
+            mFrameGenerationModeDirty = true;
+            return true;
+        }();
+        if (stale) {
+            scheduleFrame();
+            return {};
+        }
+    }
+
+    bool frameRateOverridesChanged = false;
+    {
+        std::scoped_lock lock(mPolicyLock);
+        frameRateOverridesChanged =
+                updateFrameRateOverridesLocked(consideredSignals,
+                                               mPolicy.modeOpt[getPacesetterDisplayId()]->fps);
+    }
+
+    for (auto displayModeRequest : emitModeChangedEvents) {
+        const auto mode = displayModeRequest.mode;
+        const auto modePtr = mode.modePtr;
+        bool const emitModeChangedEvent = refreshRateChanged && displayModeRequest.emitEvent;
+        if (emitModeChangedEvent || frameRateOverridesChanged) {
+            onDisplayModeAndFrameRateOverridesChanged(modePtr->getPhysicalDisplayId(), mode,
+                                                      /*clearContentRequirements*/ true);
+        }
+    }
+
+    return consideredSignals;
+}
+
+auto Scheduler::choosePacesetterMode(Fps* ordinaryFps) const -> DisplayModeChoice {
+    const auto selector = pacesetterSelectorPtrLocked();
+    auto choice = DisplayModeChoice::from(selector->getRankedFrameRates(
+            mPolicy.contentRequirements, makeGlobalSignals(*mPacesetterDisplayId)));
+    // Old-style followers match the ordinary content/idle selection, never the private panel vote.
+    if (ordinaryFps) *ordinaryFps = choice.mode.fps;
+    if (mPolicy.frameGenerationRefresh && !choice.consideredSignals.powerOnImminent) {
+        if (const auto mode = selector->getFrameGenerationMode(); mode && *mode != choice.mode) {
+            return {*mode, {}};
+        }
+    }
+    return choice;
+}
+
+auto Scheduler::chooseDisplayModes() const -> DisplayModeChoiceMap {
+    SFTRACE_CALL();
+
+    DisplayModeChoiceMap modeChoices;
+
+    Fps pacesetterFps;
+    modeChoices.try_emplace(*mPacesetterDisplayId, choosePacesetterMode(&pacesetterFps));
+
+    // Choose a mode for powered-on follower displays.
+    for (const auto& [id, display] : mDisplays) {
+        if (id == *mPacesetterDisplayId) continue;
+        if (display.powerMode != hal::PowerMode::ON) continue;
+
+        PhysicalDisplayId globalSignalsId =
+                FlagManager::getInstance().follower_arbitrary_refresh_rate_selection()
+                ? id
+                : *mPacesetterDisplayId;
+
+        auto rankedFrameRates =
+                display.selectorPtr->getRankedFrameRates(mPolicy.contentRequirements,
+                                                         makeGlobalSignals(globalSignalsId),
+                                                         pacesetterFps);
+
+        modeChoices.try_emplace(id, DisplayModeChoice::from(std::move(rankedFrameRates)));
+    }
+
+    return modeChoices;
+}
+
+GlobalSignals Scheduler::makeGlobalSignals(PhysicalDisplayId displayId) const {
+    const bool powerOffAndReset =
+            mPolicy.displayPowerTimers.get(displayId)
+                    .and_then([&](const auto& timer) REQUIRES(mPolicyLock) {
+                        return mPolicy.displayPowerModes.get(displayId).transform(
+                                [&](const auto& powerMode) {
+                                    return powerMode != hal::PowerMode::ON ||
+                                            timer.get() == TimerState::Reset;
+                                });
+                    })
+                    .value_or(false);
+
+    const bool powerOnImminent = powerOffAndReset && mDisplayPowerTimers.contains(displayId);
+
+    const bool displayIdle =
+            mPolicy.idleTimers.get(displayId)
+                    .transform([](const TimerState& state) { return state == TimerState::Expired; })
+                    .value_or(false);
+
+    return {.touch = mTouchTimer && mPolicy.touch == TouchState::Active,
+            .idle = displayIdle,
+            .powerOnImminent = powerOnImminent};
+}
+
+FrameRateMode Scheduler::getPreferredDisplayMode() {
+    std::scoped_lock policyLock(mPolicyLock);
+    std::scoped_lock displayLock(mDisplayLock);
+    const auto frameRateMode = choosePacesetterMode().mode;
+
+    // Make sure the stored mode is up to date.
+    mPolicy.modeOpt[*mPacesetterDisplayId] = frameRateMode;
+
+    return frameRateMode;
+}
+
+void Scheduler::onNewVsyncPeriodChangeTimeline(const hal::VsyncPeriodChangeTimeline& timeline) {
+    std::lock_guard<std::mutex> lock(mVsyncTimelineLock);
+    mLastVsyncPeriodChangeTimeline = std::make_optional(timeline);
+
+    const auto maxAppliedTime = systemTime() + MAX_VSYNC_APPLIED_TIME.count();
+    if (timeline.newVsyncAppliedTimeNanos > maxAppliedTime) {
+        mLastVsyncPeriodChangeTimeline->newVsyncAppliedTimeNanos = maxAppliedTime;
+    }
+}
+
+bool Scheduler::onCompositionPresented(nsecs_t presentTime) {
+    std::lock_guard<std::mutex> lock(mVsyncTimelineLock);
+    if (mLastVsyncPeriodChangeTimeline && mLastVsyncPeriodChangeTimeline->refreshRequired) {
+        if (presentTime < mLastVsyncPeriodChangeTimeline->refreshTimeNanos) {
+            // We need to composite again as refreshTimeNanos is still in the future.
+            return true;
+        }
+
+        mLastVsyncPeriodChangeTimeline->refreshRequired = false;
+    }
+    return false;
+}
+
+void Scheduler::onPacesetterDisplaySizeChanged(ui::Size displaySize) {
+    mLayerHistory.setDisplaySize(displaySize);
+}
+
+void Scheduler::setGameModeFrameRateForUid(FrameRateOverride frameRateOverride) {
+    if (frameRateOverride.frameRateHz > 0.f && frameRateOverride.frameRateHz < 1.f) {
+        return;
+    }
+
+    if (FlagManager::getInstance().game_default_frame_rate()) {
+        // update the frame rate override mapping in LayerHistory
+        mLayerHistory.updateGameModeFrameRateOverride(frameRateOverride);
+    } else {
+        mFrameRateOverrideMappings.setGameModeRefreshRateForUid(frameRateOverride);
+    }
+
+    onFrameRateOverridesChanged();
+}
+
+void Scheduler::setGameDefaultFrameRateForUid(FrameRateOverride frameRateOverride) {
+    if (!FlagManager::getInstance().game_default_frame_rate() ||
+        (frameRateOverride.frameRateHz > 0.f && frameRateOverride.frameRateHz < 1.f)) {
+        return;
+    }
+
+    // update the frame rate override mapping in LayerHistory
+    mLayerHistory.updateGameDefaultFrameRateOverride(frameRateOverride);
+}
+
+void Scheduler::setPreferredRefreshRateForUid(FrameRateOverride frameRateOverride) {
+    if (frameRateOverride.frameRateHz > 0.f && frameRateOverride.frameRateHz < 1.f) {
+        return;
+    }
+
+    mFrameRateOverrideMappings.setPreferredRefreshRateForUid(frameRateOverride);
+    onFrameRateOverridesChanged();
+}
+
+void Scheduler::updateSmallAreaDetection(
+        std::vector<std::pair<int32_t, float>>& uidThresholdMappings) {
+    mSmallAreaDetectionAllowMappings.update(uidThresholdMappings);
+}
+
+void Scheduler::setSmallAreaDetectionThreshold(int32_t appId, float threshold) {
+    mSmallAreaDetectionAllowMappings.setThresholdForAppId(appId, threshold);
+}
+
+bool Scheduler::isSmallDirtyArea(int32_t appId, uint32_t dirtyArea) {
+    std::optional<float> oThreshold = mSmallAreaDetectionAllowMappings.getThresholdForAppId(appId);
+    if (oThreshold) {
+        return mLayerHistory.isSmallDirtyArea(dirtyArea, oThreshold.value());
+    }
+    return false;
+}
+
+} // namespace android::scheduler

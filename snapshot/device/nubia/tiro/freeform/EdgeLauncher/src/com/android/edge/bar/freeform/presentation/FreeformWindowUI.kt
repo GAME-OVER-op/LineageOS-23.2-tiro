@@ -404,16 +404,13 @@ private fun BoxScope.WindowSurface(
                             it.holder.addCallback(surfaceCallback)
                         }
                     },
-                    update = { it.visibility = if (isBubbleMode) View.INVISIBLE else View.VISIBLE },
+                    update = { it.visibility = if (isBubbleMode || state.geometryMasked) View.INVISIBLE else View.VISIBLE },
                     modifier = Modifier.fillMaxSize()
                 )
 
-                val showVeil = state.isPaused || !state.isSurfaceReady || state.isAppLaunching
-                if (!isBubbleMode) AnimatedVisibility(
-                    visible = showVeil,
-                    enter = fadeIn(),
-                    exit = fadeOut()
-                ) {
+                // A separate SurfaceView layer must not show its previous buffer through a fade.
+                val showVeil = state.geometryMasked || state.isPaused || !state.isSurfaceReady || state.isAppLaunching
+                if (!isBubbleMode && showVeil) {
                     Surface(
                         modifier = Modifier.fillMaxSize(),
                         color = MaterialTheme.colorScheme.surface
@@ -493,16 +490,21 @@ private fun BoxScope.ResizeHandles(
     var initialHeight by remember { mutableIntStateOf(0) }
     var initialX by remember { mutableFloatStateOf(0f) }
 
-    fun startResize() {
+    var gestureActive by remember { mutableStateOf(false) }
+    fun startResize(): Boolean {
+        if (gestureActive) return false
+        gestureActive = true
         val snap = stateManager.state.value
         initialWidth = snap.width
         initialHeight = snap.height
         initialX = snap.x
         onResizeStarted()
         stateManager.onResizeStart()
+        return true
     }
 
     fun endResize() {
+        gestureActive = false
         onResizeEnded()
         stateManager.onResizeEnd()
     }

@@ -29,7 +29,9 @@ namespace android::surfaceflinger {
     X(NextSlot) X(SourceGap) X(CadenceDrift) X(SlotRatio) X(SlotPhase) X(FpsCap) \
     X(NotHalfRefresh) X(PredictionPhase) X(Deferred) X(LookaheadSelected) X(LowerPriority) \
     X(CandidateInvalidated) X(MissingCompositionLayer) X(GpuSubmitted) X(VideoGpuSubmitted) \
-    X(RenderFallback) X(NoPresentFence) X(Presented) X(PresentTimeout)
+    X(RenderFallback) X(NoPresentFence) X(Presented) X(PresentTimeout) \
+    X(ContentPreferred) X(ContentStandby) X(PhaseAlreadyUsed) X(PhaseRedraw) X(OriginalProtectedSlot) \
+    X(YuvGpuSubmitted) X(NotForeground) X(SessionChanged) X(Overview)
 
 enum class FrameGenerationEvent : uint8_t {
 #define EVENT_ENUM(name) name,

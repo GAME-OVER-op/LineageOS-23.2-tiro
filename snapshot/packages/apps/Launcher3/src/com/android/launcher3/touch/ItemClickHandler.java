@@ -37,6 +37,11 @@ import android.content.Intent;
 import android.content.pm.LauncherApps;
 import android.content.pm.PackageInstaller.SessionInfo;
 import android.os.Process;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.ResultReceiver;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Log;
@@ -78,6 +83,8 @@ import com.android.launcher3.widget.WidgetAddFlowHandler;
 import com.android.launcher3.widget.WidgetManagerHelper;
 
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 
@@ -89,7 +96,9 @@ public class ItemClickHandler {
     private static final String TAG = "ItemClickHandler";
     private static final boolean DEBUG = true;
     private static final String FREEFORM_PACKAGES = "nubia_freeform_active_packages";
-    private static final String RESUME_FREEFORM = "com.android.edge.bar.ACTION_RESUME_FULLSCREEN";
+    private static final String PREPARE_FREEFORM = "com.android.edge.bar.ACTION_PREPARE_LAUNCHER_OPEN";
+    // Main-thread callbacks. Ignore repeated taps until this launch has exactly one owner.
+    private static final Map<String, ResultReceiver> sPendingFreeformLaunches = new HashMap<>();
 
     /**
      * Instance used for click handling on items
@@ -449,32 +458,55 @@ public class ItemClickHandler {
             return false;
         }
         final String pkg = component.getPackageName();
-        // Edge holds the overlay until it moves the live task. If the hint is stale or the
-        // request isn't accepted, keep the normal icon-launch path and its original intent.
+        if (sPendingFreeformLaunches.containsKey(pkg)) return true;
+        // Edge closes its host and parks the live task. Launcher owns the original icon intent.
         try {
             final String packages = Settings.Secure.getString(launcher.getContentResolver(),
                     FREEFORM_PACKAGES);
             if (packages == null || !("," + packages + ",").contains("," + pkg + ",")) {
                 return false;
             }
-            final Intent request = new Intent(RESUME_FREEFORM).setPackage("com.android.edge.bar")
+            final Handler main = new Handler(Looper.getMainLooper());
+            final long deadline = SystemClock.uptimeMillis() + 3000;
+            final Intent original = new Intent(intent);
+            class Pending extends ResultReceiver implements Runnable {
+                Pending() { super(main); }
+
+                @Override public void run() { sPendingFreeformLaunches.remove(pkg, this); }
+
+                @Override protected void onReceiveResult(int code, Bundle unused) {
+                    if (!sPendingFreeformLaunches.remove(pkg, this)) return;
+                    main.removeCallbacks(this);
+                    if (launcher.isDestroyed() || SystemClock.uptimeMillis() >= deadline) return;
+                    if (code == Activity.RESULT_OK) {
+                        // A concurrent maximize button already presented the task.
+                        launcher.logAppLaunch(launcher.getStatsLogManager(), item,
+                                new InstanceIdSequence().newInstanceId());
+                    } else if (code == Activity.RESULT_CANCELED && launcher.hasBeenResumed()) {
+                        launcher.startActivitySafely(view.isAttachedToWindow() ? view : null,
+                                original, item);
+                    }
+                }
+            }
+            final Pending pending = new Pending();
+            final Intent request = new Intent(PREPARE_FREEFORM).setPackage("com.android.edge.bar")
                     .putExtra("package_name", pkg)
+                    .putExtra("reply", pending).putExtra("deadline", deadline)
                     .putExtra(Intent.EXTRA_USER_HANDLE, item.user.getIdentifier());
+            sPendingFreeformLaunches.put(pkg, pending);
+            main.postAtTime(pending, deadline);
             launcher.sendOrderedBroadcast(request, Manifest.permission.INTERNAL_SYSTEM_WINDOW,
                     new BroadcastReceiver() {
                         @Override
                         public void onReceive(Context context, Intent result) {
-                            if (getResultCode() == Activity.RESULT_OK) {
-                                launcher.logAppLaunch(launcher.getStatsLogManager(), item,
-                                        new InstanceIdSequence().newInstanceId());
-                            } else if (!launcher.isDestroyed()) {
-                                launcher.startActivitySafely(view.isAttachedToWindow() ? view : null,
-                                        intent, item);
+                            if (getResultCode() != Activity.RESULT_OK) {
+                                pending.onReceiveResult(Activity.RESULT_CANCELED, null);
                             }
                         }
                     }, null, Activity.RESULT_CANCELED, null, null);
             return true;
         } catch (SecurityException e) {
+            sPendingFreeformLaunches.remove(pkg);
             Log.w(TAG, "Unable to request freeform handoff", e);
             return false;
         }

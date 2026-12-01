@@ -80,7 +80,7 @@ struct Buffer {
 
     // 0 selects history, 1 selects the current frame, and intermediate values adaptively blend.
     // Finite values are clamped to [0, 1]. Missing or unsupported history uses the current frame.
-    // If only compatible history can be imported, an interpolation request draws that frame alone.
+    // An unreadable scheduled current frame fails the draw: history may be a future image.
     float interpolationFraction = 1.f;
 
     // Optional per-request diagnostic, initialized to false by the caller. RenderEngine only sets

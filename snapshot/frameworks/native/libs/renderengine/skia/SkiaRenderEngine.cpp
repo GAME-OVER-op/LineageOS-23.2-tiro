@@ -303,9 +303,9 @@ bool framesAreCompatible(const Buffer& source, const ExternalTexture& output,
 }
 
 const sk_sp<SkRuntimeEffect>& getFrameInterpolationEffect() {
-    // Two samples at the same texture coordinate. Large premultiplied RGBA changes increase
-    // the current frame's weight to reduce ghosting, without moving the endpoints or reversing
-    // the progression. Using a convex mix of full RGBA keeps translucent pixels premultiplied.
+    // At high contrast, favor the nearer endpoint slightly. Both weight curves are symmetric
+    // about 0.5, so swapping the frames and complementing the fraction gives the same color.
+    // Mix full RGBA at the same coordinate to keep translucent pixels premultiplied.
     static const auto effect = [] {
         auto [effect, error] = SkRuntimeEffect::MakeForShader(SkString(R"(
             uniform shader previousFrame;
@@ -318,8 +318,9 @@ const sk_sp<SkRuntimeEffect>& getFrameInterpolationEffect() {
                 half4 change = abs(current - previous);
                 float delta = max(max(change.r, change.g), max(change.b, change.a));
                 float reactive = smoothstep(0.04, 0.30, delta);
-                float weight = fraction + 0.8 * reactive * fraction * (1.0 - fraction);
-                return mix(previous, current, half(weight));
+                float eased = smoothstep(0.0, 1.0, fraction);
+                float weight = mix(fraction, eased, 0.25 * reactive);
+                return previous * half(1.0 - weight) + current * half(weight);
             }
         )"));
         if (!effect) {

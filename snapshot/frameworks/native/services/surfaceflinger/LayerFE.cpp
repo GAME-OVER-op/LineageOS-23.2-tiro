@@ -339,7 +339,7 @@ void LayerFE::prepareBufferStateClientComposition(
         // Keep the currently displayed buffer as the shader's fallback. If the
         // GPU cannot import the second image, don't show the future frame early.
         input.previousFrame = frameGenerationNext;
-        input.previousFrameFence = Fence::NO_FENCE;
+        input.previousFrameFence = frameGenerationNextFence;
         input.interpolationFraction = 1.f - frameGenerationFraction;
         input.interpolationUsed = frameGenerationUsed;
     }

@@ -1445,6 +1445,9 @@ std::optional<base::unique_fd> Output::composeSurfaces(
         SFTRACE_NAME("ClientCompositionCacheMiss");
         mClientCompositionRequestCache->add(tex->getBuffer()->getId(), clientCompositionDisplay,
                                             clientCompositionLayers);
+    } else if (mClientCompositionRequestCache) {
+        // An interpolating draw may overwrite this target even on fallback or failure.
+        mClientCompositionRequestCache->remove(tex->getBuffer()->getId());
     }
 
     // We boost GPU frequency here because there will be color spaces conversion

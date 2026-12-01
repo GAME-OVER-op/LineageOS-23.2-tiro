@@ -16,6 +16,7 @@
 package com.android.edge.bar.freeform
 
 import android.content.Context
+import android.app.Activity
 import android.view.Display
 import android.util.Log
 import android.view.SurfaceHolder
@@ -145,7 +146,9 @@ class FreeformWindowCompose(
         }
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (!destroyed) viewModel.onHolderChanged(width, height)
+    }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         if (!destroyed) destroy("App surface detached")
@@ -188,6 +191,22 @@ class FreeformWindowCompose(
         return started
     }
 
+    /** Let Launcher handle its own intent once the old overlay and display are gone. */
+    fun onLauncherOpen(user: Int, onResult: (Int) -> Unit): Boolean {
+        if (user != userId) return false
+        if (fullscreenRequested && !destroyed) return requestFullscreen { moved ->
+            onResult(if (moved) Activity.RESULT_OK else Activity.RESULT_FIRST_USER)
+        }
+        if (released) return false
+        afterRelease.add { ok -> onResult(if (ok) Activity.RESULT_CANCELED else Activity.RESULT_FIRST_USER) }
+        if (!destroyed) {
+            destroyed = true
+            windowController.removeWindow()
+            finishDestroy()
+        }
+        return true
+    }
+
     fun onHostedTaskRemoved(task: Int) {
         if (!destroyed && !fullscreenRequested) viewModel.onHostedTaskRemoved(task)
     }
@@ -197,11 +216,20 @@ class FreeformWindowCompose(
 
     fun onHostedTaskMovedToFullscreen() {
         if (destroyed || fullscreenRequested) return
-        destroy("Hosted task was moved outside Freeform")
+        destroyed = true
+        windowController.removeWindow()
+        finishDestroy()
     }
 
+    private var released = false
+    private val afterRelease = mutableListOf<(Boolean) -> Unit>()
+
     private fun finishDestroy() {
-        viewModel.destroy()
-        viewModel.freeformWindowManager.unregisterWindow(packageName, this)
+        viewModel.destroy { ok ->
+            released = true
+            viewModel.freeformWindowManager.unregisterWindow(packageName, this)
+            afterRelease.forEach { it(ok) }
+            afterRelease.clear()
+        }
     }
 }

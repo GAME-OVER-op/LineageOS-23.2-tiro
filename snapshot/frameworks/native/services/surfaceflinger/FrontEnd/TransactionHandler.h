@@ -17,6 +17,7 @@
 #pragma once
 
 #include <semaphore.h>
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string_view>
@@ -63,6 +64,9 @@ public:
     TransactionReadiness isBarrierSignalledOrExpired(const TransactionFlushState&);
 
     bool hasPendingTransactions();
+    bool hasPendingFrameGenerationBoundary() const {
+        return mPendingFrameGenerationBoundaries.load() != 0;
+    }
     // Moves transactions from the lockless queue.
     void collectTransactions();
     std::vector<QueuedTransactionState> flushTransactions(const ReadyTransactionDeferrer& = {});
@@ -107,6 +111,8 @@ private:
             mPendingTransactionQueues;
     LocklessQueue<QueuedTransactionState> mLocklessTransactionQueue;
     std::atomic<size_t> mPendingTransactionCount = 0;
+    // Includes the producer queue and all positions in the per-token FIFOs.
+    std::atomic<size_t> mPendingFrameGenerationBoundaries = 0;
     ftl::SmallVector<TransactionFilter, 3> mTransactionReadyFilters;
 
     std::mutex mStalledMutex;

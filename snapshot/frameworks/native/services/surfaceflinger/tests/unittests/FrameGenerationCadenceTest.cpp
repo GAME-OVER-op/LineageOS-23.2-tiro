@@ -27,17 +27,124 @@ TEST(FrameGenerationCadenceTest, InsertsMidpointFor60To120) {
     EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + 2 * k120Hz, last + 2 * k120Hz, k120Hz, 0));
 }
 
-TEST(FrameGenerationCadenceTest, PreservesEvenSlotsForVideo) {
+TEST(FrameGenerationCadenceTest, VerifiedThirtyAndFilmFillEveryPanelSlotUnlessCapped) {
     constexpr int64_t last = 1'000'000'000;
     const auto thirty = stableCadence(k60Hz, 2, last);
     EXPECT_FLOAT_EQ(.5f, thirty.fraction(last + k60Hz, last + 2 * k60Hz, k60Hz, 60));
     const auto thirty120 = stableCadence(k120Hz, 4, last);
-    EXPECT_FLOAT_EQ(0.f, thirty120.fraction(last + k120Hz, last + 4 * k120Hz, k120Hz, 60));
-    EXPECT_FLOAT_EQ(.5f, thirty120.fraction(last + 2 * k120Hz, last + 4 * k120Hz, k120Hz, 60));
+    for (int step = 1; step < 4; ++step) {
+        const auto present = last + step * k120Hz, next = last + 4 * k120Hz;
+        for (int cap : {0, 120}) {
+            EXPECT_FLOAT_EQ(static_cast<float>(step) / 4.f, thirty120.fraction(present, next, k120Hz, cap));
+        }
+        EXPECT_FLOAT_EQ(step == 2 ? .5f : 0.f, thirty120.fraction(present, next, k120Hz, 60));
+    }
     const auto twentyFour = stableCadence(k120Hz, 5, last);
-    EXPECT_FLOAT_EQ(.2f, twentyFour.fraction(last + k120Hz, last + 5 * k120Hz, k120Hz, 120));
-    EXPECT_FLOAT_EQ(.8f, twentyFour.fraction(last + 4 * k120Hz, last + 5 * k120Hz, k120Hz, 120));
-    EXPECT_FLOAT_EQ(0.f, twentyFour.fraction(last + 2 * k120Hz, last + 5 * k120Hz, k120Hz, 60));
+    for (int step = 1; step < 5; ++step) {
+        const auto present = last + step * k120Hz;
+        const auto next = last + 5 * k120Hz;
+        const float expected = step == 2 ? .4f : 0.f; // Tie goes to the earlier tick.
+        for (int cap : {0, 120}) {
+            EXPECT_FLOAT_EQ(static_cast<float>(step) / 5.f, twentyFour.fraction(present, next, k120Hz, cap));
+        }
+        EXPECT_FLOAT_EQ(expected, twentyFour.fraction(present, next, k120Hz, 60));
+        // Although the average would be 48 fps, the shorter spacing is only two ticks.
+        EXPECT_FLOAT_EQ(0.f, twentyFour.fraction(present, next, k120Hz, 48));
+    }
+}
+
+TEST(FrameGenerationCadenceTest, CapLimitsSpacingBetweenInsertsAndBothOriginals) {
+    constexpr int64_t last = 1'000'000'000, due = last + 6 * k120Hz;
+    const auto cadence = stableCadence(k120Hz, 6, last);
+    for (int step = 0; step <= 6; ++step) {
+        const float expected = step == 2 || step == 4 ? static_cast<float>(step) / 6.f : 0.f;
+        EXPECT_FLOAT_EQ(expected, cadence.fraction(last + step * k120Hz, due, k120Hz, 60));
+    }
+}
+
+TEST(FrameGenerationCadenceTest, ThirtyOnNinetyFitsTwoInsertsWithoutExceedingPanelRate) {
+    constexpr int64_t tick = 11'111'111, last = 1'000'000'000, due = last + 3 * tick;
+    const auto cadence = stableCadence(tick, 3, last);
+    for (int step = 1; step < 3; ++step) {
+        EXPECT_FLOAT_EQ(static_cast<float>(step) / 3.f, cadence.fraction(last + step * tick, due, tick, 120));
+        EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + step * tick, due, tick, 60));
+    }
+    EXPECT_EQ(0, cadence.deferredTicks(due, tick, 120, true));
+}
+
+TEST(FrameGenerationCadenceTest, LookaheadFollowingLateReleaseRespectsTheActuallyDisplayedOriginal) {
+    constexpr int64_t nominal = 1'000'000'000, actual = nominal + k120Hz, due = nominal + 4 * k120Hz;
+    const auto cadence = stableCadence(k120Hz, 4, nominal);
+    auto why = FrameGenerationEvent::UsablePair;
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(actual + k120Hz, due, k120Hz, 60, &why, actual));
+    EXPECT_EQ(FrameGenerationEvent::OriginalProtectedSlot, why);
+    EXPECT_FLOAT_EQ(.5f, cadence.fraction(actual + k120Hz, due, k120Hz, 120, nullptr, actual));
+}
+
+TEST(FrameGenerationCadenceTest, NinetyTo120UsesOnlyTheFreeTickOfEachCycle) {
+    FrameGenerationCadence cadence;
+    constexpr int rhythm[] = {2, 1, 1};
+    int64_t last = 1'000'000'000;
+    uint64_t frame = 1;
+    cadence.observe(frame, last, k120Hz);
+    for (int i = 0; i < 18; ++i) {
+        const int slots = rhythm[i % 3];
+        const auto due = last + slots * k120Hz;
+        if (i >= 6) {
+            EXPECT_EQ(4 * k120Hz / 3, cadence.sourceInterval());
+            EXPECT_EQ(due, cadence.predictedNext());
+            EXPECT_EQ(due, cadence.projectSourceTimestamp(last, last + 11'111'111));
+            EXPECT_FLOAT_EQ(slots == 2 ? .5f : 0.f,
+                            cadence.fraction(last + k120Hz, due, k120Hz, 120));
+            EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, due, k120Hz, 90));
+            EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, 0, k120Hz, 120));
+            if (slots == 1) {
+                // An isolated missing native slot is not a new two-tick phase.
+                EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, due + k120Hz, k120Hz, 120));
+            }
+            EXPECT_FALSE(cadence.canDeferForMidpoint(due, k120Hz, 120));
+            EXPECT_EQ(0, cadence.deferredTicks(due, k120Hz, 120, true));
+        }
+        cadence.observe(++frame, due, k120Hz);
+        last = due;
+    }
+}
+
+TEST(FrameGenerationCadenceTest, FiftyTo120FollowsTheWholeFiveIntervalCycle) {
+    FrameGenerationCadence cadence;
+    constexpr int rhythm[] = {2, 2, 3, 2, 3};
+    int64_t last = 1'000'000'000;
+    cadence.observe(1, last, k120Hz);
+    for (uint32_t i = 0; i < 35; ++i) {
+        const int slots = rhythm[i % 5];
+        const auto due = last + slots * k120Hz;
+        if (i >= 15) {
+            EXPECT_EQ(due, cadence.predictedNext());
+            EXPECT_FLOAT_EQ(1.f / static_cast<float>(slots),
+                            cadence.fraction(last + k120Hz, due, k120Hz, 120));
+            EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, due, k120Hz, 60));
+            EXPECT_FLOAT_EQ(slots == 3 ? 2.f / 3.f : 0.f,
+                            cadence.fraction(last + 2 * k120Hz, due, k120Hz, 120));
+            EXPECT_EQ(0, cadence.deferredTicks(due, k120Hz, 120, true));
+        }
+        cadence.observe(i + 2, due, k120Hz);
+        last = due;
+    }
+}
+
+TEST(FrameGenerationCadenceTest, KeepsFixedCadenceThroughOneShortOutlierButNotAStall) {
+    int64_t last = 1'000'000'000;
+    auto cadence = stableCadence(k120Hz, 2, last);
+    // Do not fill the anomalous interval itself. The next good pair can use the old estimate.
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, last + 3 * k120Hz, k120Hz, 120));
+    last += 3 * k120Hz;
+    cadence.observe(6, last, k120Hz);
+    EXPECT_EQ(2 * k120Hz, cadence.sourceInterval());
+    EXPECT_FLOAT_EQ(.5f, cadence.fraction(last + k120Hz, last + 2 * k120Hz, k120Hz, 120));
+    last += 6 * k120Hz; // Even a sub-85ms stall cannot preserve a half-rate lock.
+    cadence.observe(7, last, k120Hz);
+    EXPECT_EQ(0, cadence.predictedNext());
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, last + 2 * k120Hz, k120Hz, 120));
 }
 
 TEST(FrameGenerationCadenceTest, SkipsSeekAndRefreshChange) {
@@ -51,8 +158,12 @@ TEST(FrameGenerationCadenceTest, SkipsSeekAndRefreshChange) {
 
 TEST(FrameGenerationCadenceTest, DoesNotGenerateAtPanelRate) {
     constexpr int64_t last = 1'000'000'000;
-    const auto cadence = stableCadence(k120Hz, 1, last);
+    auto cadence = stableCadence(k120Hz, 1, last);
     EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, last + k120Hz, k120Hz, 0));
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + k120Hz, last + 2 * k120Hz, k120Hz, 0));
+    cadence.observe(6, last + 2 * k120Hz, k120Hz); // One lost refresh is not half-rate.
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(last + 3 * k120Hz, last + 4 * k120Hz, k120Hz, 0));
+    EXPECT_EQ(0, cadence.deferredTicks(last + 4 * k120Hz, k120Hz, 120, true));
 }
 
 TEST(FrameGenerationCadenceTest, InsertsBeforeJustReadyOriginalWithoutBreakingCadence) {
@@ -76,6 +187,48 @@ TEST(FrameGenerationCadenceTest, DefersAtHalfRefreshOnly) {
     EXPECT_FALSE(thirtyAt60.canDeferForMidpoint(last + 2 * k60Hz, k120Hz, 120));
     const auto thirtyAt120 = stableCadence(k120Hz, 4, last);
     EXPECT_FALSE(thirtyAt120.canDeferForMidpoint(last + 4 * k120Hz, k120Hz, 120));
+}
+
+TEST(FrameGenerationCadenceTest, OnlyBuffered30On120CanDeferByTwoTicks) {
+    constexpr int64_t last = 1'000'000'000;
+    const auto half = stableCadence(k120Hz, 2, last);
+    EXPECT_EQ(1, half.deferredTicks(last + 2 * k120Hz, k120Hz, 120, false));
+    EXPECT_EQ(1, half.deferredTicks(last + 2 * k120Hz, k120Hz, 120, true));
+    auto quarter = stableCadence(k120Hz, 4, last);
+    const auto due = last + 4 * k120Hz;
+    auto why = FrameGenerationEvent::UsablePair;
+    EXPECT_EQ(0, quarter.deferredTicks(due, k120Hz, 120, false, &why));
+    EXPECT_EQ(FrameGenerationEvent::NotHalfRefresh, why);
+    EXPECT_EQ(2, quarter.deferredTicks(due, k120Hz, 60, true));
+    EXPECT_EQ(2, quarter.deferredTicks(due, k120Hz, 120, true));
+    EXPECT_EQ(0, quarter.deferredTicks(due, k120Hz, 59, true, &why));
+    EXPECT_EQ(FrameGenerationEvent::FpsCap, why);
+    EXPECT_EQ(0, quarter.deferredTicks(due + k120Hz, k120Hz, 120, true, &why));
+    EXPECT_EQ(FrameGenerationEvent::PredictionPhase, why);
+    const auto fifteen = stableCadence(k60Hz, 4, last);
+    EXPECT_EQ(0, fifteen.deferredTicks(last + 4 * k60Hz, k60Hz, 60, true));
+    const auto film = stableCadence(k120Hz, 5, last);
+    EXPECT_EQ(0, film.deferredTicks(last + 5 * k120Hz, k120Hz, 120, true));
+    quarter.observe(6, due + k120Hz, k120Hz); // Need clean cadence again to hold a ready frame.
+    EXPECT_EQ(0, quarter.deferredTicks(due + 5 * k120Hz, k120Hz, 60, true, &why));
+    EXPECT_EQ(FrameGenerationEvent::CadenceUnstable, why);
+}
+
+TEST(FrameGenerationCadenceTest, ReacquiresAfterFrameDiscontinuityOrSourceRateChange) {
+    constexpr int64_t last = 1'000'000'000;
+    auto cadence = stableCadence(k120Hz, 2, last);
+    const auto start = last + 2 * k120Hz;
+    cadence.observe(12, start, k120Hz);
+    EXPECT_EQ(0, cadence.predictedNext());
+    for (uint32_t i = 1; i <= 3; ++i) cadence.observe(12 + i, start + 2 * i * k120Hz, k120Hz);
+    const auto half = start + 6 * k120Hz;
+    EXPECT_EQ(1, cadence.deferredTicks(half + 2 * k120Hz, k120Hz, 120, false));
+    for (uint32_t i = 1; i <= 3; ++i) cadence.observe(15 + i, half + i * k120Hz, k120Hz);
+    const auto native = half + 3 * k120Hz;
+    EXPECT_EQ(native + k120Hz, cadence.predictedNext());
+    EXPECT_FLOAT_EQ(0.f, cadence.fraction(native + k120Hz, native + 2 * k120Hz, k120Hz, 120));
+    cadence.observe(2, native + k120Hz, k120Hz);
+    EXPECT_EQ(0, cadence.predictedNext());
 }
 
 TEST(FrameGenerationCadenceTest, AnchorsVideoTimestampsToOriginalVblank) {
@@ -114,7 +267,7 @@ TEST(FrameGenerationCadenceTest, ShortMeasuredVblanksAreStillFullRate) {
     constexpr int64_t start = 1'000'000'000;
     constexpr int64_t slot = 8'280'000;
     FrameGenerationCadence cadence;
-    for (int64_t i = 0; i < 5; ++i) {
+    for (uint32_t i = 0; i < 5; ++i) {
         cadence.observe(i + 1, start + i * slot, k120Hz);
     }
     EXPECT_EQ(start + 5 * slot, cadence.predictedNext());

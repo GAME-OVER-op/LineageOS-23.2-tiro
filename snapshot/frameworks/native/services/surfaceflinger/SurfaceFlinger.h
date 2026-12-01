@@ -82,6 +82,9 @@
 #include "Effects/Daltonizer.h"
 #include "FrameGenerationPolicy.h"
 #include "FrameGenerationCadence.h"
+#include "FrameGenerationContent.h"
+#include "FrameGenerationPair.h"
+#include "FrameGenerationSession.h"
 #include "FrontEnd/Caching/MergeableHierarchyManager.h"
 #include "FrontEnd/DisplayInfo.h"
 #include "FrontEnd/LayerCreationArgs.h"
@@ -1675,22 +1678,36 @@ private:
     frontend::LayerSnapshotBuilder mLayerSnapshotBuilder GUARDED_BY(kMainThreadContext);
     struct FrameGenerationSource {
         uint32_t sequence;
-        uint64_t currentFrame;
-        uint64_t currentBuffer;
+        surfaceflinger::FrameGenerationPairId pair;
+        sp<Fence> originalAcquireFence;
         std::shared_ptr<renderengine::ExternalTexture> next;
         std::shared_ptr<BufferData> nextData;
         float fraction;
         bool video;
+        nsecs_t holdUntil = 0;
+        bool repeat = false;
+        sp<Fence> orderedReadFence; // Last GPU read of this exact A..B, also needed on advance.
     };
     struct FrameGenerationHistory {
         surfaceflinger::FrameGenerationCadence cadence;
+        surfaceflinger::FrameGenerationContent content;
+        surfaceflinger::FrameGenerationPhase<sp<Fence>> submitted;
         nsecs_t lastSeen = 0;
         nsecs_t retryAfter = 0;
-        uint64_t deferredFrame = 0;
-        uint32_t deferredProducer = 0;
+        surfaceflinger::FrameGenerationPairId deferredPair{};
         nsecs_t deferredAt = 0;
+        nsecs_t deferredUntil = 0;
+        uint64_t observedFrame = 0;
+        nsecs_t actualOriginalSlot = 0;
+        bool codecTagged = false;
+        int64_t visibleArea = 0;
+        uid_t uid = 0;
         nsecs_t sourceTimestamp = 0;
         uint32_t producer = 0;
+
+        bool retaining(nsecs_t present, nsecs_t period) const {
+            return submitted.retains(deferredPair, present, period);
+        }
     };
     struct FrameGenerationCommit {
         FrameGenerationPolicy policy;
@@ -1698,8 +1715,19 @@ private:
         nsecs_t present = 0;
         nsecs_t period = 0;
         bool missed = false;
+        bool boundary = false;
     };
     FrameGenerationCommit mFrameGenerationCommit GUARDED_BY(kMainThreadContext);
+    // Keep WM's trusted primary display focus request even when generation is disabled.
+    sp<IBinder> mFrameGenerationFocusToken GUARDED_BY(kMainThreadContext);
+    nsecs_t mFrameGenerationFocusTime GUARDED_BY(kMainThreadContext) = -1;
+    surfaceflinger::FrameGenerationSession mFrameGenerationSession GUARDED_BY(kMainThreadContext);
+    surfaceflinger::FrameGenerationModeClock mFrameGenerationModeClock GUARDED_BY(kMainThreadContext);
+    bool mFrameGenerationHighRefresh GUARDED_BY(kMainThreadContext) = false;
+    bool updateFrameGenerationSession(bool usableOutput) REQUIRES(kMainThreadContext);
+    void updateFrameGenerationRefresh(bool enabled) REQUIRES(kMainThreadContext);
+    std::optional<uint32_t> mFrameGenerationPreferred GUARDED_BY(kMainThreadContext);
+    void chooseFrameGenerationContent() REQUIRES(kMainThreadContext);
     std::optional<FrameGenerationSource> getFrameGenerationCandidate(
             const QueuedTransactionState&, surfaceflinger::FrameGenerationEvent)
             REQUIRES(kMainThreadContext);
@@ -1707,6 +1735,7 @@ private:
             GUARDED_BY(kMainThreadContext);
     std::optional<FrameGenerationSource> mFrameGenerationSource GUARDED_BY(kMainThreadContext);
     bool mFrameGenerationNeedsRestore GUARDED_BY(kMainThreadContext) = false;
+    std::optional<std::pair<LayerFilter, Rect>> mFrameGenerationDamage GUARDED_BY(kMainThreadContext);
     std::atomic<uint64_t> mFrameGenerationGpuSubmissions{0};
     std::atomic<uint64_t> mFrameGenerationVideoGpuSubmissions{0};
     std::atomic<uint64_t> mFrameGenerationPresentFences{0};

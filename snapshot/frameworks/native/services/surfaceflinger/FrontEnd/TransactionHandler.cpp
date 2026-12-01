@@ -23,7 +23,9 @@
 #include <android/gui/TransactionBarrier.h>
 #include <common/trace.h>
 #include <cutils/trace.h>
+#include <gui/LayerStatePermissions.h>
 #include <utils/Log.h>
+#include "FrontEnd/FrameGenerationBoundary.h"
 #include "FrontEnd/LayerLog.h"
 
 #include "TransactionHandler.h"
@@ -31,6 +33,13 @@
 namespace android::surfaceflinger::frontend {
 
 void TransactionHandler::queueTransaction(QueuedTransactionState&& state) {
+    state.frameGenerationBoundary = isFrameGenerationBoundary(state, [&] {
+        // WM Shell/SystemUI and remote transition owners need not have AID_SYSTEM.
+        return (LayerStatePermissions::getTransactionPermissions(state.originPid, state.originUid) &
+                layer_state_t::Permission::ROTATE_SURFACE_FLINGER) != 0;
+    });
+    // Count before publication: the main thread can collect and pop immediately after push.
+    if (state.frameGenerationBoundary) ++mPendingFrameGenerationBoundaries;
     mLocklessTransactionQueue.push(std::move(state));
     mPendingTransactionCount.fetch_add(1);
     SFTRACE_INT("TransactionQueue", static_cast<int>(mPendingTransactionCount.load()));
@@ -144,6 +153,7 @@ void TransactionHandler::popTransactionFromPending(
         std::vector<QueuedTransactionState>& transactions, TransactionFlushState& flushState,
         std::queue<QueuedTransactionState>& queue) {
     auto& transaction = queue.front();
+    if (transaction.frameGenerationBoundary) --mPendingFrameGenerationBoundaries;
     // Transaction is ready move it from the pending queue.
     flushState.firstTransaction = false;
     removeFromStalledTransactions(transaction.id);
