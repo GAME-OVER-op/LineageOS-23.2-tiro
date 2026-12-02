@@ -122,11 +122,13 @@ class FreeformStateManager(
     initialX: Float = 0f,
     initialY: Float = 0f,
     private val initialMode: WindowMode = WindowMode.NORMAL,
-    private val awaitOutputFrame: suspend (Int, Int) -> Unit,
     private val appliedSurfaceSize: () -> Pair<Int, Int>,
 ) {
     companion object {
         private const val TAG = "FreeformStateManager"
+        // Match the original resize settle + SurfaceSettled + veil hide timing.
+        private const val GEOMETRY_SETTLE_MS =
+            2 * FreeformConstants.DELAY_SURFACE_SETTLE_MS + FreeformConstants.DELAY_VEIL_HIDE_MS
     }
 
     private val statusBarHeight: Int
@@ -183,7 +185,7 @@ class FreeformStateManager(
         updateState { copy(geometryMasked = true, isResizing = drag) }
     }
 
-    // Submit display changes in order; waiting for a buffer must never block the next gesture.
+    // Submit display changes in order without blocking the next gesture on the veil timer.
     private fun resizeDisplaySurface() {
         val epoch = geometryEpoch
         val (displayWidth, displayHeight) = getAppSurfaceDimensions()
@@ -193,7 +195,9 @@ class FreeformStateManager(
                 _effect.emit(FreeformEffect.ResizeDisplay(displayWidth, displayHeight, completion))
                 val result = completion.await()
                 if (result.isSuccess) {
-                    awaitOutputFrame(displayWidth, displayHeight)
+                    // A virtual display output commit can still contain old-layout guest windows.
+                    // Restore the original settle window, with cancellation for overlapping resizes.
+                    delay(GEOMETRY_SETTLE_MS)
                 } else if (epoch == geometryEpoch) {
                     Log.w(TAG, "Could not apply overlay geometry", result.exceptionOrNull())
                     val (w, h) = appliedSurfaceSize()
@@ -318,7 +322,6 @@ class FreeformStateManager(
         clampWindowToSafeZone()
         
         resizeDisplaySurface()
-        
     }
     
     private fun handleDisplayPaused() {
@@ -561,7 +564,6 @@ class FreeformStateManager(
         }
 
         resizeDisplaySurface()
-
     }
     
     private suspend fun handleMaximize() {
@@ -604,7 +606,6 @@ class FreeformStateManager(
         }
         
         resizeDisplaySurface()
-        
     }
 
     private suspend fun handleResizeToFullscreen() {
@@ -631,7 +632,6 @@ class FreeformStateManager(
         }
 
         resizeDisplaySurface()
-
     }
 
     private suspend fun handleResizeToHalf(isLeft: Boolean) {
@@ -658,7 +658,6 @@ class FreeformStateManager(
         }
 
         resizeDisplaySurface()
-
     }
 
     private fun snapBubbleToSafeZone() {

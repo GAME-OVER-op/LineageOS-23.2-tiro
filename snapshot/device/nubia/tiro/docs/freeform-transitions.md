@@ -1,24 +1,38 @@
 # Floating window transitions on tiro
 
 Dragging a resize handle changes the outer rectangle. The app's SurfaceView stays
-attached to the virtual display, but is hidden behind an opaque card with the
-application icon. The final size and density are sent on release or cancellation;
-moving just the title bar does not resize the app. Desktop size commands and
-rotation use the same mask. A new gesture invalidates the previous reveal.
+attached and visible to the compositor, as before the Max/Freeform release;
+the Compose icon veil fades over it without toggling the view's visibility or
+changing its transparent region. The final size and density are sent on release
+or cancellation; moving just the title bar does not resize the app. Desktop size
+commands and rotation use the same veil.
 
-After the display resize returns, wait for the target holder size and a subsequent
-output-buffer transaction commit. This is the virtual display's output, not a
-promise that every guest Activity has completed relayout. A static or paused
-producer may not submit another frame: stop waiting after 500 ms. The timeout
-does not run while the handle is still being dragged.
+After the display resize returns, use the original 600 ms settle period before
+fading out the veil. The period does not block the next gesture: a newer resize
+cancels the preceding reveal, and the timer never runs during a drag. This is a
+settle period, not a signal that every guest Activity has completed relayout.
 
-The maximize button moves the live task directly and restores the overlay on
-transfer failure. An ordinary Launcher3 icon tap instead closes the overlay
-(also when minimized), waits for the display release which parks the task, then
-uses the original launcher intent and normal system transition. Neither path
-captures or enlarges a screenshot of the floating app. A tap on the bubble
-itself still restores a floating window. Auth-protected apps, shortcuts and
-other profiles retain their standard launcher entry paths.
+The fullscreen button expands an icon card from the window bounds, with the live
+overlay remaining at its original size underneath. Once the expanded card is
+submitted, hide the overlay and move the existing task to the main display. The
+card fades out on transition completion or after a bounded wait if no callback
+arrives. Failed moves restore the original overlay. With animations disabled or
+when the card is unavailable the button uses a normal live-task move. No app
+frame is captured or enlarged by the overlay animation.
+
+An ordinary Launcher3 icon tap instead fades out the overlay (also when
+minimized) with the standard close animation, then waits for the display release
+which parks the task. Launcher3 uses the original launcher intent and requests
+its normal system transition. Tapping the bubble itself still restores a
+floating window. Auth-protected apps, shortcuts and other profiles retain their
+standard launcher entry paths.
+
+The handoff reply is a framework `ResultReceiver` backed by a Binder callback.
+Launcher3 keeps its private pending-click subclass local; sending the subclass
+in the broadcast kills the receiving process during unparceling. Edge rejects
+an invalid reply without detaching the overlay. The virtual display is used
+until the close animation finishes, and an explicit failure does not launch
+the app behind Edge's back.
 
 ## Check on the device
 
@@ -33,9 +47,12 @@ other profiles retain their standard launcher entry paths.
 3. From a visible window use maximize. Separately tap its ordinary app icon
    from Home/all apps with the window visible and minimized. Try a double tap
    and two different apps with windows: only the requested overlay should close.
-   No bubble or enlarged copy of the previous frame should play over the new
-   activity. Compare task/display IDs before and after, playback position and
-   navigation state. A guest app can recreate its Activity on configuration change.
+   The fullscreen button should expand only the icon card and fade to the live
+   activity. For the Launcher3 tap, verify both the overlay fade-out and the
+   normal opening animation; compare with a tap when there is no overlay. No
+   bubble or enlarged copy of the previous frame should play over the new activity.
+   Compare task/display IDs, playback position and navigation state. A guest app
+   can recreate its Activity on configuration change.
 4. Repeat with system animations disabled, try Home/Recents/back during a
    transition, remove the app's task, and try a different launcher alias or a
    shortcut. Check for orphan windows/displays or late launches. ADB dumps can

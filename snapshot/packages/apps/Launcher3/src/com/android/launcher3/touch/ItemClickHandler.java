@@ -40,6 +40,7 @@ import android.os.Process;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Parcel;
 import android.os.ResultReceiver;
 import android.os.SystemClock;
 import android.provider.Settings;
@@ -489,9 +490,20 @@ public class ItemClickHandler {
                 }
             }
             final Pending pending = new Pending();
+            // Bundle writes the concrete Parcelable class name. Only send the framework
+            // ResultReceiver across processes, keeping Pending behind its Binder callback.
+            final ResultReceiver wireReply;
+            final Parcel parcel = Parcel.obtain();
+            try {
+                pending.writeToParcel(parcel, 0);
+                parcel.setDataPosition(0);
+                wireReply = ResultReceiver.CREATOR.createFromParcel(parcel);
+            } finally {
+                parcel.recycle();
+            }
             final Intent request = new Intent(PREPARE_FREEFORM).setPackage("com.android.edge.bar")
                     .putExtra("package_name", pkg)
-                    .putExtra("reply", pending).putExtra("deadline", deadline)
+                    .putExtra("reply", wireReply).putExtra("deadline", deadline)
                     .putExtra(Intent.EXTRA_USER_HANDLE, item.user.getIdentifier());
             sPendingFreeformLaunches.put(pkg, pending);
             main.postAtTime(pending, deadline);
@@ -499,8 +511,9 @@ public class ItemClickHandler {
                     new BroadcastReceiver() {
                         @Override
                         public void onReceive(Context context, Intent result) {
-                            if (getResultCode() != Activity.RESULT_OK) {
-                                pending.onReceiveResult(Activity.RESULT_CANCELED, null);
+                            final int code = getResultCode();
+                            if (code != Activity.RESULT_OK) {
+                                pending.onReceiveResult(code, null);
                             }
                         }
                     }, null, Activity.RESULT_CANCELED, null, null);

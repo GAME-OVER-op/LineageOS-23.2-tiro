@@ -29,8 +29,6 @@ import com.android.edge.bar.freeform.data.*
 import com.android.edge.bar.freeform.domain.FreeformConstants
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
 import kotlin.coroutines.resume
 
 class FreeformWindowViewModel(
@@ -73,7 +71,6 @@ class FreeformWindowViewModel(
     private var appliedDisplayWidth = 0
     private var appliedDisplayHeight = 0
     private var appliedDisplayDensityDpi = 0
-    private val holderSize = MutableStateFlow(0 to 0)
 
     var overlayView: View? = null
 
@@ -92,7 +89,6 @@ class FreeformWindowViewModel(
             initialX = initialX,
             initialY = initialY,
             initialMode = if (desktopMode) WindowMode.DESKTOP else WindowMode.NORMAL,
-            awaitOutputFrame = ::awaitResizedOutput,
             appliedSurfaceSize = { appliedDisplayWidth to appliedDisplayHeight },
         )
     }
@@ -131,32 +127,6 @@ class FreeformWindowViewModel(
     }
     
     val windowState: StateFlow<WindowState> get() = stateManager.state
-
-    fun onHolderChanged(width: Int, height: Int) {
-        holderSize.value = width to height
-    }
-
-    private suspend fun awaitResizedOutput(width: Int, height: Int) {
-        val host = surfaceView ?: return
-        // Binder acceptance is not a frame. Wait for the requested buffer geometry and
-        // a subsequent BLAST commit, bounded for paused/static producers.
-        withTimeoutOrNull(500L) {
-            holderSize.first { it.first == width && it.second == height }
-            if (surfaceView !== host || !host.holder.surface.isValid) return@withTimeoutOrNull
-            suspendCancellableCoroutine<Unit> { ready ->
-                try {
-                    SurfaceControl.Transaction().use { tx ->
-                        tx.addTransactionCommittedListener(context.mainExecutor) {
-                            if (ready.isActive) ready.resume(Unit)
-                        }
-                        host.applyTransactionToFrame(tx)
-                    }
-                } catch (_: IllegalStateException) {
-                    if (ready.isActive) ready.resume(Unit)
-                }
-            }
-        }
-    }
 
     fun setupSurfaceView(view: SurfaceView) {
         surfaceView = view
@@ -601,7 +571,7 @@ class FreeformWindowViewModel(
                 val task = repository.findTaskOnDisplay(packageName, userId, displayId)
                     .getOrThrow() ?: return@launch
                 hostedTaskId = task
-                success = windowController.handoffFullscreen { options ->
+                success = windowController.handoffFullscreen(windowState.value.appIcon) { options ->
                     moveHostedTaskFullscreen(task, displayId, options)
                 }
                 Log.i(TAG, "Fullscreen handoff task=$task from=$displayId success=$success")

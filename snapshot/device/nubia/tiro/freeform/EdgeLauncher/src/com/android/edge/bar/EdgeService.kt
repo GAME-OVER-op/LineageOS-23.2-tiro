@@ -24,10 +24,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.os.BadParcelableException
 import android.os.IBinder
 import android.os.ResultReceiver
 import android.os.SystemClock
 import android.os.UserHandle
+import android.util.Log
 import android.view.Display
 import android.view.WindowManager
 import com.android.edge.bar.freeform.FreeformTaskStackListener
@@ -40,6 +42,7 @@ import com.android.edge.bar.freeform.FreeformWindowManager
  */
 class EdgeService : Service() {
     companion object {
+        private const val TAG = "EdgeService"
         private const val MAX_TASKS = 100
         private const val INVALID_TASK_ID = -1
 
@@ -67,7 +70,16 @@ class EdgeService : Service() {
             if (SystemClock.uptimeMillis() >= intent.getLongExtra("deadline", 0L)) return
             val name = intent.getStringExtra(EXTRA_PACKAGE_NAME) ?: return
             val window = freeformWM.getWindow(name) ?: return
-            val reply = intent.getParcelableExtra("reply", ResultReceiver::class.java) ?: return
+            val reply = try {
+                intent.getParcelableExtra("reply", ResultReceiver::class.java)
+            } catch (e: BadParcelableException) {
+                Log.w(TAG, "Invalid Launcher handoff reply", e)
+                null
+            }
+            if (reply == null) {
+                resultCode = Activity.RESULT_FIRST_USER
+                return
+            }
             if (window.onLauncherOpen(intent.getIntExtra(Intent.EXTRA_USER_HANDLE, -1)) { code ->
                     reply.send(code, null)
                 }) resultCode = Activity.RESULT_OK // accepted; reply follows actual display release

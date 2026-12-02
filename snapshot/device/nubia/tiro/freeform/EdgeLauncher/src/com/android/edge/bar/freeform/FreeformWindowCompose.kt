@@ -146,9 +146,7 @@ class FreeformWindowCompose(
         }
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        if (!destroyed) viewModel.onHolderChanged(width, height)
-    }
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         if (!destroyed) destroy("App surface detached")
@@ -199,11 +197,7 @@ class FreeformWindowCompose(
         }
         if (released) return false
         afterRelease.add { ok -> onResult(if (ok) Activity.RESULT_CANCELED else Activity.RESULT_FIRST_USER) }
-        if (!destroyed) {
-            destroyed = true
-            windowController.removeWindow()
-            finishDestroy()
-        }
+        destroy("Opening app from Launcher")
         return true
     }
 
