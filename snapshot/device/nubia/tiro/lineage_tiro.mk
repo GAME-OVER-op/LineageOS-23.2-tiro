@@ -31,6 +31,10 @@ PRODUCT_NAME := lineage_tiro
 PRODUCT_SYSTEM_DEVICE := NX769J
 PRODUCT_SYSTEM_NAME := NX769J-UN
 
+# Remove Android's default game FPS override until the user chooses otherwise.
+PRODUCT_SYSTEM_PROPERTIES += \
+    persist.sys.game_default_frame_rate.disabled=true
+
 # === DTSX identity compatibility ===
 PRODUCT_SYSTEM_PROPERTIES += \
     ro.build.product=P855A01

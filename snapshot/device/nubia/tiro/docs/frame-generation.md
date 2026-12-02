@@ -5,6 +5,17 @@ provided by the tiro resource overlay, independently of the disabled GPP/FRC++
 stack. The per-user setting can enable only selected applications or default to
 Auto. Per-application overrides are Default, Off, Video only and Auto.
 
+The separate developer option **High frame rate in games** removes Android's
+default 60 FPS override for games. It is on by default on tiro. Either explicit
+choice is saved in `persist.sys.game_default_frame_rate.disabled`, independent
+of the developer options master switch. The old
+`debug.graphics.game_default_frame_rate.disabled` property is a temporary
+override when set; changing the switch clears it. For a reboot check, test
+both switch positions and compare the saved property and UI after each reboot.
+Keep the switch in the same position when comparing FrameGen with and without
+the test module: this setting can change the game's original FPS, but neither
+forces the panel to 120 Hz nor generates frames.
+
 System Server resolves the foreground user's package settings to UIDs and applies
 the policy in SurfaceFlinger. Video-only mode uses the MediaCodec/BufferQueue
 producer API marker forwarded by BLAST, not a package name or layer-name heuristic.
