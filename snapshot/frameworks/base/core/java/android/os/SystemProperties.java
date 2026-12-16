@@ -96,13 +96,20 @@ public class SystemProperties {
         }
     }
 
+    // Tango module: keep the native declarations so libandroid_runtime.so can
+    // register them in both 64-bit and translated 32-bit processes. The public
+    // methods below route 32-bit calls to Java fallbacks instead, so the
+    // OPlus-only SystemProperties native implementations are never required.
+    private static final boolean TANGO_32BIT =
+            !"aarch64".equals(System.getProperty("os.arch"));
+
     // The one-argument version of native_get used to be a regular native function. Nowadays,
     // we use the two-argument form of native_get all the time, but we can't just delete the
     // one-argument overload: apps use it via reflection, as the UnsupportedAppUsage annotation
     // indicates. Let's just live with having a Java function with a very unusual name.
     @UnsupportedAppUsage
     private static String native_get(String key) {
-        return native_get(key, "");
+        return TANGO_32BIT ? tangoGet(key, "") : native_get(key, "");
     }
 
     private static native String native_get(String key, String def);
@@ -120,6 +127,33 @@ public class SystemProperties {
     private static native void native_add_change_callback();
     private static native void native_report_sysprop_change();
 
+    // Java fallbacks used only by the translated 32-bit Tango runtime.
+    private static String tangoGet(String key, String def) { return def; }
+    private static int tangoGetInt(String key, int def) { return def; }
+    private static long tangoGetLong(String key, long def) { return def; }
+    private static boolean tangoGetBoolean(String key, boolean def) { return def; }
+    private static long tangoFind(String name) { return 0; }
+    private static String tangoGet(long handle) { return ""; }
+    private static int tangoGetInt(long handle, int def) { return def; }
+    private static long tangoGetLong(long handle, long def) { return def; }
+    private static boolean tangoGetBoolean(long handle, boolean def) { return def; }
+    private static void tangoSet(String key, String val) {}
+    private static void tangoAddChangeCallback() {}
+    private static void tangoReportSyspropChange() {}
+
+    private static String getProp(String key, String def) {
+        return TANGO_32BIT ? tangoGet(key, def) : native_get(key, def);
+    }
+    private static int getPropInt(String key, int def) {
+        return TANGO_32BIT ? tangoGetInt(key, def) : native_get_int(key, def);
+    }
+    private static long getPropLong(String key, long def) {
+        return TANGO_32BIT ? tangoGetLong(key, def) : native_get_long(key, def);
+    }
+    private static boolean getPropBoolean(String key, boolean def) {
+        return TANGO_32BIT ? tangoGetBoolean(key, def) : native_get_boolean(key, def);
+    }
+
     /**
      * Get the String value for the given {@code key}.
      *
@@ -131,7 +165,7 @@ public class SystemProperties {
     @SystemApi
     public static String get(@NonNull String key) {
         if (TRACK_KEY_ACCESS) onKeyAccess(key);
-        return native_get(key, "");
+        return getProp(key, "");
     }
 
     /**
@@ -147,7 +181,7 @@ public class SystemProperties {
     @SystemApi
     public static String get(@NonNull String key, @Nullable String def) {
         if (TRACK_KEY_ACCESS) onKeyAccess(key);
-        return native_get(key, def);
+        return getProp(key, def);
     }
 
     /**
@@ -162,7 +196,7 @@ public class SystemProperties {
     @SystemApi
     public static int getInt(@NonNull String key, int def) {
         if (TRACK_KEY_ACCESS) onKeyAccess(key);
-        return native_get_int(key, def);
+        return getPropInt(key, def);
     }
 
     /**
@@ -177,7 +211,7 @@ public class SystemProperties {
     @SystemApi
     public static long getLong(@NonNull String key, long def) {
         if (TRACK_KEY_ACCESS) onKeyAccess(key);
-        return native_get_long(key, def);
+        return getPropLong(key, def);
     }
 
     /**
@@ -197,7 +231,7 @@ public class SystemProperties {
     @SystemApi
     public static boolean getBoolean(@NonNull String key, boolean def) {
         if (TRACK_KEY_ACCESS) onKeyAccess(key);
-        return native_get_boolean(key, def);
+        return getPropBoolean(key, def);
     }
 
     /**
@@ -217,7 +251,7 @@ public class SystemProperties {
                     + "' is longer than " + PROP_VALUE_MAX + " bytes: " + val);
         }
         if (TRACK_KEY_ACCESS) onKeyAccess(key);
-        native_set(key, val);
+        if (TANGO_32BIT) tangoSet(key, val); else native_set(key, val);
     }
 
     /**
@@ -231,7 +265,7 @@ public class SystemProperties {
     public static void addChangeCallback(@NonNull Runnable callback) {
         synchronized (sChangeCallbacks) {
             if (sChangeCallbacks.size() == 0) {
-                native_add_change_callback();
+                if (TANGO_32BIT) tangoAddChangeCallback(); else native_add_change_callback();
             }
             sChangeCallbacks.add(callback);
         }
@@ -294,7 +328,7 @@ public class SystemProperties {
      */
     @UnsupportedAppUsage
     public static void reportSyspropChanged() {
-        native_report_sysprop_change();
+        if (TANGO_32BIT) tangoReportSyspropChange(); else native_report_sysprop_change();
     }
 
     /**
@@ -329,7 +363,7 @@ public class SystemProperties {
      * @hide
      */
     @Nullable public static Handle find(@NonNull String name) {
-        long nativeHandle = native_find(name);
+        long nativeHandle = TANGO_32BIT ? tangoFind(name) : native_find(name);
         if (nativeHandle == 0) {
             return null;
         }
@@ -349,28 +383,28 @@ public class SystemProperties {
          * @return Value of the property
          */
         @NonNull public String get() {
-            return native_get(mNativeHandle);
+            return TANGO_32BIT ? tangoGet(mNativeHandle) : native_get(mNativeHandle);
         }
         /**
          * @param def default value
          * @return value or {@code def} on parse error
          */
         public int getInt(int def) {
-            return native_get_int(mNativeHandle, def);
+            return TANGO_32BIT ? tangoGetInt(mNativeHandle, def) : native_get_int(mNativeHandle, def);
         }
         /**
          * @param def default value
          * @return value or {@code def} on parse error
          */
         public long getLong(long def) {
-            return native_get_long(mNativeHandle, def);
+            return TANGO_32BIT ? tangoGetLong(mNativeHandle, def) : native_get_long(mNativeHandle, def);
         }
         /**
          * @param def default value
          * @return value or {@code def} on parse error
          */
         public boolean getBoolean(boolean def) {
-            return native_get_boolean(mNativeHandle, def);
+            return TANGO_32BIT ? tangoGetBoolean(mNativeHandle, def) : native_get_boolean(mNativeHandle, def);
         }
 
         private Handle(long nativeHandle) {
