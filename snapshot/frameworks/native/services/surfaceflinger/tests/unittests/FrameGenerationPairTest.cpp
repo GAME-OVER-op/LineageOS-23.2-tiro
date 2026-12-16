@@ -102,7 +102,7 @@ TEST(FrameGenerationPairTest, EachFutureSlotCanAdvanceOnExactlyThePreviousRead) 
     constexpr int64_t last = 1'000'000'000, due = last + 5 * kTick;
     int reads[5]{}; // First the producer acquire, then four distinct GPU completions.
     FrameGenerationCadence cadence;
-    for (int i = 0; i <= 4; ++i) cadence.observe(i + 1, last - (4 - i) * 5 * kTick, kTick);
+    for (int i = 0; i <= 4; ++i) cadence.observe(static_cast<uint64_t>(i + 1), last - (4 - i) * 5 * kTick, kTick);
     FrameGenerationPhase<const int*> phase;
     for (int step = 1; step < 5; ++step) {
         const auto now = last + step * kTick;
@@ -185,7 +185,7 @@ TEST(FrameGenerationPairTest, LateOnlyThirtyUsesBothHeldTicksAt120ButJustOnePhas
     constexpr int64_t due = 1'000'000'000;
     for (int cap : {60, 120}) {
         FrameGenerationCadence cadence;
-        for (int i = 0; i < 5; ++i) cadence.observe(i + 1, due - (5 - i) * 4 * kTick, kTick);
+        for (int i = 0; i < 5; ++i) cadence.observe(static_cast<uint64_t>(i + 1), due - (5 - i) * 4 * kTick, kTick);
         FrameGenerationPhase<const int*> phase;
         int producer{}, first{}, second{};
         ASSERT_EQ(Event::UsablePair, phase.decide(kAB, &producer, true, true, due, kTick,

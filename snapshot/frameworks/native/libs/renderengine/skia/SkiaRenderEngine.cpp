@@ -308,19 +308,92 @@ const sk_sp<SkRuntimeEffect>& getFrameInterpolationEffect() {
     // Mix full RGBA at the same coordinate to keep translucent pixels premultiplied.
     static const auto effect = [] {
         auto [effect, error] = SkRuntimeEffect::MakeForShader(SkString(R"(
+            // Adaptive temporal blend ported from the app-side gpp_frc_repo pass:
+            // reactive / composition / instability masks, a four-direction pan hint,
+            // HUD/text protection and neighborhood clipping. Works for any fraction.
             uniform shader previousFrame;
             uniform shader currentFrame;
             uniform float fraction;
 
+            const float kThreshold = 0.035;
+            const float kHi = 0.035 + 0.12;
+
+            float luma(half3 c) { return dot(float3(c), float3(0.299, 0.587, 0.114)); }
+            float max3(float3 v) { return max(v.x, max(v.y, v.z)); }
+            float delta(half4 a, half4 b) {
+                float3 d = float3(b.rgb - a.rgb);
+                return max(abs(dot(d, float3(0.299, 0.587, 0.114))), max3(abs(d)) * 0.72);
+            }
+
             half4 main(float2 xy) {
-                half4 previous = previousFrame.eval(xy);
-                half4 current = currentFrame.eval(xy);
-                half4 change = abs(current - previous);
-                float delta = max(max(change.r, change.g), max(change.b, change.a));
-                float reactive = smoothstep(0.04, 0.30, delta);
-                float eased = smoothstep(0.0, 1.0, fraction);
-                float weight = mix(fraction, eased, 0.25 * reactive);
-                return previous * half(1.0 - weight) + current * half(weight);
+                half4 prev = previousFrame.eval(xy);
+                half4 cur = currentFrame.eval(xy);
+                half4 cR = currentFrame.eval(xy + float2(1, 0));
+                half4 cL = currentFrame.eval(xy - float2(1, 0));
+                half4 cD = currentFrame.eval(xy + float2(0, 1));
+                half4 cU = currentFrame.eval(xy - float2(0, 1));
+                half4 pR = previousFrame.eval(xy + float2(1, 0));
+                half4 pL = previousFrame.eval(xy - float2(1, 0));
+                half4 pD = previousFrame.eval(xy + float2(0, 1));
+                half4 pU = previousFrame.eval(xy - float2(0, 1));
+
+                float center = delta(prev, cur);
+                float dR = delta(pR, cR), dL = delta(pL, cL), dD = delta(pD, cD), dU = delta(pU, cU);
+                float avgDelta = center * 0.36 + (dR + dL + dD + dU) * 0.16;
+                float maxDelta = max(center, max(max(dR, dL), max(dD, dU)));
+
+                // Pan hint: does the current frame shifted by 2 px match history better?
+                float eR = delta(prev, currentFrame.eval(xy + float2(2, 0)));
+                float eL = delta(prev, currentFrame.eval(xy - float2(2, 0)));
+                float eD = delta(prev, currentFrame.eval(xy + float2(0, 2)));
+                float eU = delta(prev, currentFrame.eval(xy - float2(0, 2)));
+                float best = eR; float2 dir = float2(1, 0);
+                if (eL < best) { best = eL; dir = float2(-1, 0); }
+                if (eD < best) { best = eD; dir = float2(0, 1); }
+                if (eU < best) { best = eU; dir = float2(0, -1); }
+                float dirConf = saturate((center - best) / 0.078);
+
+                float reactive = min(smoothstep(kThreshold, kHi, max(center, avgDelta * 0.85)), 0.90);
+                float composition = saturate(smoothstep(kThreshold * 0.82, kHi * 1.08,
+                                                        mix(avgDelta, maxDelta, 0.35)) * 1.15);
+                float instability = smoothstep(kHi * 1.15, kHi * 2.15, max(maxDelta, center * 1.25));
+                float edge = abs(luma(cR.rgb) - luma(cL.rgb)) + abs(luma(cD.rgb) - luma(cU.rgb));
+                float staticSharp = smoothstep(0.16, 0.42, edge) *
+                        (1.0 - smoothstep(kThreshold, kHi, center));
+                float pan = dirConf * composition;
+                reactive = saturate(reactive + instability * 0.12 + pan * 0.06 + staticSharp * 0.10);
+
+                // Reactive pixels lean toward the frame that is shown next (current).
+                float t = saturate(fraction);
+                float reactiveWeight = mix(t, 1.0, mix(0.72, 0.82, instability));
+                float weight = mix(t, reactiveWeight, reactive);
+                half4 temporal = mix(prev, cur, half(weight));
+
+                half4 blur5 = cur * 0.40 + (cR + cL + cD + cU) * 0.15;
+                half4 dirSoft = cur * 0.44 + (currentFrame.eval(xy + dir) +
+                        currentFrame.eval(xy - dir)) * 0.22 + (currentFrame.eval(xy + dir * 2) +
+                        currentFrame.eval(xy - dir * 2)) * 0.06;
+                half4 curSoft = mix(blur5, dirSoft, half(saturate(pan * 0.75)));
+                float detail = length(float3(cur.rgb - blur5.rgb));
+                float blurAmt = composition * 0.34 * mix(1.0, 0.74, smoothstep(0.06, 0.24, detail));
+                blurAmt = saturate(blurAmt * mix(1.0, 0.48, staticSharp) + pan * 0.10);
+                // Softening is strongest at the midpoint and vanishes at the endpoints.
+                float midpoint = 1.0 - abs(2.0 * t - 1.0);
+                blurAmt *= midpoint;
+                half4 softCurrent = mix(cur, curSoft, half(blurAmt));
+                half4 outc = mix(temporal, softCurrent, half(max(blurAmt, instability * 0.40 * midpoint)));
+
+                half3 mn = min(min(min(cur.rgb, prev.rgb), min(cR.rgb, cL.rgb)), min(cD.rgb, cU.rgb));
+                mn = min(mn, min(min(pR.rgb, pL.rgb), min(pD.rgb, pU.rgb)));
+                half3 mx = max(max(max(cur.rgb, prev.rgb), max(cR.rgb, cL.rgb)), max(cD.rgb, cU.rgb));
+                mx = max(mx, max(max(pR.rgb, pL.rgb), max(pD.rgb, pU.rgb)));
+                float margin = mix(0.020, 0.064, max(composition, instability)) +
+                        max3(abs(float3(cur.rgb - prev.rgb))) * 0.045;
+                // Stay premultiplied: clip color, then never exceed alpha.
+                outc.rgb = clamp(outc.rgb, mn - half(margin), mx + half(margin));
+                outc.a = mix(prev.a, cur.a, half(weight));
+                outc.rgb = min(max(outc.rgb, half3(0)), half3(outc.a));
+                return outc;
             }
         )"));
         if (!effect) {

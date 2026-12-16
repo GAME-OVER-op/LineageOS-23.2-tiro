@@ -20,7 +20,7 @@ import static com.android.settings.display.FrameGenerationStore.APPS;
 import static com.android.settings.display.FrameGenerationStore.APP_AUTO;
 import static com.android.settings.display.FrameGenerationStore.APP_DEFAULT;
 import static com.android.settings.display.FrameGenerationStore.APP_OFF;
-import static com.android.settings.display.FrameGenerationStore.APP_VIDEO_ONLY;
+import static com.android.settings.display.FrameGenerationStore.APP_ON;
 import static com.android.settings.display.FrameGenerationStore.DEFAULT_MODE;
 
 import android.app.Dialog;
@@ -67,7 +67,7 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
     private static final String TAG = "FrameGenerationAppSettings";
     private static final String MODE_DIALOG = "app_mode";
     private static final String QUERY = "query";
-    private static final int[] MODES = {APP_DEFAULT, APP_OFF, APP_VIDEO_ONLY, APP_AUTO};
+    private static final int[] MODES = {APP_OFF, APP_ON, APP_AUTO};
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final Map<String, Preference> mAppRows = new LinkedHashMap<>();
@@ -269,7 +269,7 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
             final Preference row = app.getValue();
             // The backing map is already sorted by localized label. Active overrides first,
             // then explicit exclusions, then inherited/default policy; search keeps this order.
-            final int group = mode == APP_AUTO || mode == APP_VIDEO_ONLY ? 0
+            final int group = mode == APP_AUTO || mode == APP_ON ? 0
                     : mode == APP_OFF ? 1 : 2;
             row.setOrder(group * appCount + index++);
             final String modeSummary = mode == APP_DEFAULT
@@ -322,7 +322,7 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
     private static int modeLabel(int mode) {
         return switch (mode) {
             case APP_OFF -> R.string.frame_generation_app_off;
-            case APP_VIDEO_ONLY -> R.string.frame_generation_app_video_only;
+            case APP_ON -> R.string.frame_generation_app_on;
             case APP_AUTO -> R.string.frame_generation_auto;
             default -> R.string.frame_generation_app_default;
         };
@@ -340,9 +340,16 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
             final String packageName = args.getString(PACKAGE);
             final CharSequence[] labels = new CharSequence[MODES.length];
             int selection = 0;
-            final int mode = getParentFragment() instanceof FrameGenerationAppSettings parent
-                    ? FrameGenerationStore.getAppMode(parent.mStore.getAppModes(), packageName)
+            final FrameGenerationAppSettings owner =
+                    getParentFragment() instanceof FrameGenerationAppSettings parent ? parent : null;
+            int mode = owner != null
+                    ? FrameGenerationStore.getAppMode(owner.mStore.getAppModes(), packageName)
                     : APP_DEFAULT;
+            if (mode == APP_DEFAULT) {
+                // Without an override, preselect the mode the app effectively inherits.
+                mode = owner != null && owner.mStore.getInt(DEFAULT_MODE, 0) == 1
+                        ? APP_AUTO : APP_OFF;
+            }
             for (int index = 0; index < MODES.length; index++) {
                 labels[index] = getText(modeLabel(MODES[index]));
                 if (MODES[index] == mode) {

@@ -18,7 +18,7 @@ package com.android.server.display;
 
 import static com.android.server.display.FrameGenerationPolicy.MODE_AUTO;
 import static com.android.server.display.FrameGenerationPolicy.MODE_OFF;
-import static com.android.server.display.FrameGenerationPolicy.MODE_VIDEO;
+import static com.android.server.display.FrameGenerationPolicy.MODE_ON;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -66,7 +66,7 @@ public class FrameGenerationPolicyTest {
     public void parsesOnlySupportedIntegerModes() throws IOException {
         assertEquals(Map.of(), FrameGenerationPolicy.parseAppModes(null));
         assertEquals(Map.of(), FrameGenerationPolicy.parseAppModes("{}"));
-        assertEquals(Map.of("pkg.off", MODE_OFF, "pkg.video", MODE_VIDEO, "pkg.auto", MODE_AUTO),
+        assertEquals(Map.of("pkg.off", MODE_OFF, "pkg.video", MODE_AUTO, "pkg.auto", MODE_AUTO),
                 FrameGenerationPolicy.parseAppModes("""
                         {"pkg.off":-1,"pkg.string":"1","pkg.null":null,"pkg.video":1,
                          "pkg.float":2.0,"pkg.default":0,"pkg.list":[2],"pkg.auto":2}
@@ -92,10 +92,10 @@ public class FrameGenerationPolicyTest {
         final PackageState core = pkg("android", Process.SYSTEM_UID, true);
         final PackageState isolated = pkg("pkg.isolated", Process.FIRST_ISOLATED_UID, true);
         final List<PackageState> packages = List.of(video, off, differentUser, core, isolated);
-        final Map<String, Integer> modes = Map.of("pkg.video", MODE_VIDEO, "pkg.off", MODE_OFF,
+        final Map<String, Integer> modes = Map.of("pkg.video", MODE_ON, "pkg.off", MODE_OFF,
                 "pkg.other", MODE_AUTO, "android", MODE_AUTO, "pkg.isolated", MODE_AUTO);
 
-        assertEquals(Map.of(uid(APP_ID), MODE_VIDEO, uid(APP_ID + 1), MODE_OFF),
+        assertEquals(Map.of(uid(APP_ID), MODE_ON, uid(APP_ID + 1), MODE_OFF),
                 FrameGenerationPolicy.resolveUidOverrides(USER_ID, false, modes, packages));
         assertEquals(Map.of(UserHandle.getUid(OTHER_USER_ID, APP_ID + 2), MODE_AUTO),
                 FrameGenerationPolicy.resolveUidOverrides(OTHER_USER_ID, false, modes, packages));
@@ -113,9 +113,9 @@ public class FrameGenerationPolicyTest {
         final PackageState off = pkg("pkg.off", APP_ID + 4, true);
 
         final Map<String, Integer> modes = Map.of("pkg.systemui", MODE_AUTO,
-                "pkg.updated", MODE_VIDEO, "pkg.off", MODE_OFF);
+                "pkg.updated", MODE_ON, "pkg.off", MODE_OFF);
         assertEquals(Map.of(uid(APP_ID), MODE_OFF, uid(APP_ID + 1), MODE_OFF,
-                        uid(APP_ID + 2), MODE_VIDEO, uid(APP_ID + 4), MODE_OFF),
+                        uid(APP_ID + 2), MODE_ON, uid(APP_ID + 4), MODE_OFF),
                 FrameGenerationPolicy.resolveUidOverrides(USER_ID, true, modes,
                         List.of(systemUi, systemApp, updatedSystemApp, ordinaryApp, off)));
     }
@@ -129,9 +129,9 @@ public class FrameGenerationPolicyTest {
         assertEquals(Map.of(uid(APP_ID), MODE_OFF), FrameGenerationPolicy.resolveUidOverrides(
                 USER_ID, false, Map.of("pkg.first", MODE_AUTO), packages));
         assertEquals(Map.of(uid(APP_ID), MODE_OFF), FrameGenerationPolicy.resolveUidOverrides(
-                USER_ID, true, Map.of("pkg.second", MODE_VIDEO), packages));
-        assertEquals(Map.of(uid(APP_ID), MODE_VIDEO), FrameGenerationPolicy.resolveUidOverrides(
-                USER_ID, true, Map.of("pkg.first", MODE_VIDEO, "pkg.second", MODE_VIDEO),
+                USER_ID, true, Map.of("pkg.second", MODE_ON), packages));
+        assertEquals(Map.of(uid(APP_ID), MODE_ON), FrameGenerationPolicy.resolveUidOverrides(
+                USER_ID, true, Map.of("pkg.first", MODE_ON, "pkg.second", MODE_ON),
                 packages));
         assertEquals(Map.of(uid(APP_ID), MODE_OFF), FrameGenerationPolicy.resolveUidOverrides(
                 USER_ID, true, Map.of("pkg.first", MODE_OFF), packages));

@@ -32,8 +32,9 @@ import java.util.TreeMap;
 final class FrameGenerationPolicy {
     static final int MODE_OFF = -1;
     private static final int MODE_NOT_SELECTED = 0;
-    static final int MODE_VIDEO = 1;
+    static final int MODE_VIDEO = 1; // Legacy "video only"; read as auto.
     static final int MODE_AUTO = 2;
+    static final int MODE_ON = 3;
 
     private FrameGenerationPolicy() {}
 
@@ -63,8 +64,8 @@ final class FrameGenerationPolicy {
                 }
                 switch (reader.nextString()) {
                     case "-1" -> modes.put(name, MODE_OFF);
-                    case "1" -> modes.put(name, MODE_VIDEO);
-                    case "2" -> modes.put(name, MODE_AUTO);
+                    case "1", "2" -> modes.put(name, MODE_AUTO);
+                    case "3" -> modes.put(name, MODE_ON);
                     default -> { }
                 }
             }

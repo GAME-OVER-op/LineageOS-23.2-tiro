@@ -2961,7 +2961,7 @@ void SurfaceFlinger::chooseFrameGenerationContent() {
     for (const auto& [sequence, h] : mFrameGenerationHistory) {
         const auto mode = commit.policy.modeForUid(h.uid);
         if (mode <= FrameGenerationPolicy::kModeNotSelected ||
-            (mode != FrameGenerationPolicy::kModeAuto && !h.codecTagged) ||
+            (!FrameGenerationPolicy::coversAllContent(mode) && !h.codecTagged) ||
             commit.present < h.retryAfter) continue;
         const auto sourceInterval = h.cadence.sourceInterval();
         if (commit.policy.maxFps > 0 && sourceInterval > 0 &&
@@ -3143,7 +3143,7 @@ std::optional<SurfaceFlinger::FrameGenerationSource> SurfaceFlinger::getFrameGen
     const auto& bufferInfo = legacy->second->mBufferInfo;
     const auto producer = legacy->second->getDrawingState().producerId;
     const auto pairStatus = [&]() FTL_FAKE_GUARD(kMainThreadContext) {
-        if (!video && mode != FrameGenerationPolicy::kModeAuto) return FrameGenEvent::VideoOnly;
+        if (!video && !FrameGenerationPolicy::coversAllContent(mode)) return FrameGenEvent::VideoOnly;
         if (!requested->isSimpleBufferUpdate(state)) return FrameGenEvent::ComplexBufferUpdate;
         if (!bufferInfo.mBuffer || bufferInfo.mFrameNumber != snapshot->frameNumber ||
             bufferInfo.mBuffer->getId() != prev->getId() || !requested->bufferData ||
@@ -3247,7 +3247,8 @@ bool SurfaceFlinger::deferFrameGenerationBuffer(const TransactionHandler::Transa
                                               txn.desiredPresentTime, projected, commit.present,
                                               commit.period);
     const int ticks = why == FrameGenEvent::UsablePair ? history.cadence.deferredTicks(
-            commit.present, commit.period, commit.policy.maxFps, history.content.bufferedVideo(), &why) : 0;
+            commit.present, commit.period, commit.policy.maxFps, history.content.bufferedVideo(), &why,
+            FrameGenerationPolicy::maxDeferredSpan(commit.policy.modeForUid(history.uid))) : 0;
     if (!ticks) {
         mFrameGenerationDiagnostics.note(candidate->sequence, why);
         ++mFrameGenerationNoSlot;
@@ -3371,7 +3372,7 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
     const auto activeMode = commit.policy.modeForUid(mFrameGenerationSession.window()->uid);
     // In Auto the request belongs to the foreground app, even when it is temporarily static
     // or running natively at the current 60 Hz. Do not gate on successful inserts or touch.
-    const bool usableContent = activeMode == FrameGenerationPolicy::kModeAuto ||
+    const bool usableContent = FrameGenerationPolicy::coversAllContent(activeMode) ||
             std::any_of(mFrameGenerationHistory.begin(), mFrameGenerationHistory.end(),
                         [](const auto& entry) { return entry.second.codecTagged; });
     updateFrameGenerationRefresh(mFrameGenerationSession.wantsRefresh(

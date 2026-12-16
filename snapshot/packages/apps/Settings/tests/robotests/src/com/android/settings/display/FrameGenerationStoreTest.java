@@ -19,7 +19,7 @@ package com.android.settings.display;
 import static com.android.settings.display.FrameGenerationStore.APP_AUTO;
 import static com.android.settings.display.FrameGenerationStore.APP_DEFAULT;
 import static com.android.settings.display.FrameGenerationStore.APP_OFF;
-import static com.android.settings.display.FrameGenerationStore.APP_VIDEO_ONLY;
+import static com.android.settings.display.FrameGenerationStore.APP_ON;
 import static com.android.settings.display.FrameGenerationStore.getAppMode;
 import static com.android.settings.display.FrameGenerationStore.parseAppModes;
 import static com.android.settings.display.FrameGenerationStore.updateAppModes;
@@ -54,14 +54,14 @@ public class FrameGenerationStoreTest {
     @Test
     public void writingOverrides_keepsIntegerModesAndUnrelatedPackages() throws Exception {
         final JSONObject modes = parseAppModes("{\"com.example.first\":-1}");
-        final String serialized = updateAppModes(modes, SECOND_APP, APP_VIDEO_ONLY);
-        assertEquals("{\"com.example.first\":-1,\"com.example.second\":1}", serialized);
+        final String serialized = updateAppModes(modes, SECOND_APP, APP_ON);
+        assertEquals("{\"com.example.first\":-1,\"com.example.second\":3}", serialized);
         assertEquals(APP_OFF, getAppMode(parseAppModes(serialized), FIRST_APP));
-        assertEquals(APP_VIDEO_ONLY, getAppMode(parseAppModes(serialized), SECOND_APP));
+        assertEquals(APP_ON, getAppMode(parseAppModes(serialized), SECOND_APP));
 
         final String updated = updateAppModes(modes, FIRST_APP, APP_AUTO);
         assertEquals(APP_AUTO, getAppMode(parseAppModes(updated), FIRST_APP));
-        assertEquals(APP_VIDEO_ONLY, getAppMode(parseAppModes(updated), SECOND_APP));
+        assertEquals(APP_ON, getAppMode(parseAppModes(updated), SECOND_APP));
     }
 
     @Test

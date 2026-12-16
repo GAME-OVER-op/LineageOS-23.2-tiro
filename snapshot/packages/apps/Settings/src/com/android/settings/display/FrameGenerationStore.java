@@ -35,8 +35,9 @@ final class FrameGenerationStore {
 
     static final int APP_DEFAULT = 0; // In the JSON, represented by the absence of a key.
     static final int APP_OFF = -1;
-    static final int APP_VIDEO_ONLY = 1;
+    static final int APP_LEGACY_VIDEO_ONLY = 1; // Old value, shown and stored as auto.
     static final int APP_AUTO = 2;
+    static final int APP_ON = 3;
 
     private static final String TAG = "FrameGenerationStore";
 
@@ -117,7 +118,9 @@ final class FrameGenerationStore {
 
     static int getAppMode(JSONObject appModes, String packageName) {
         final Object value = appModes.opt(packageName);
-        return value instanceof Integer mode && isAppMode(mode) ? mode : APP_DEFAULT;
+        if (!(value instanceof Integer mode)) return APP_DEFAULT;
+        if (mode == APP_LEGACY_VIDEO_ONLY) return APP_AUTO;
+        return isAppMode(mode) ? mode : APP_DEFAULT;
     }
 
     static String updateAppModes(JSONObject appModes, String packageName, int mode)
@@ -131,6 +134,6 @@ final class FrameGenerationStore {
     }
 
     private static boolean isAppMode(int mode) {
-        return mode == APP_DEFAULT || mode == APP_OFF || mode == APP_VIDEO_ONLY || mode == APP_AUTO;
+        return mode == APP_DEFAULT || mode == APP_OFF || mode == APP_ON || mode == APP_AUTO;
     }
 }

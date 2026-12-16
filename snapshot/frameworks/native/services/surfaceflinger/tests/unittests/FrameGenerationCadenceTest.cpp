@@ -327,4 +327,21 @@ TEST(FrameGenerationDiagnosticsTest, ReportsDistinctTimingRejections) {
 }
 
 } // namespace
+TEST(FrameGenerationCadenceTest, SelectedAppsMayHoldAnyUniformRhythmWithinTheSourceGap) {
+    constexpr int64_t last = 1'000'000'000;
+    for (int span : {3, 4, 5, 6}) {
+        const auto cadence = stableCadence(k120Hz, span, last);
+        const auto due = last + span * k120Hz;
+        EXPECT_EQ(span == 4 ? 2 : 0, cadence.deferredTicks(due, k120Hz, 120, true)) << span;
+        EXPECT_EQ(0, cadence.deferredTicks(due, k120Hz, 120, false, nullptr, span - 1)) << span;
+        EXPECT_EQ(span / 2, cadence.deferredTicks(due, k120Hz, 120, false, nullptr, span)) << span;
+    }
+    // 20 FPS at 60 Hz would hold B for 50 ms; still within the 85 ms gap limit.
+    const auto slow = stableCadence(k60Hz, 3, last);
+    EXPECT_EQ(1, slow.deferredTicks(last + 3 * k60Hz, k60Hz, 60, false, nullptr, 6));
+    // 15 FPS at 60 Hz would release B 100 ms after A: never held.
+    const auto tooSlow = stableCadence(k60Hz, 4, last);
+    EXPECT_EQ(0, tooSlow.deferredTicks(last + 4 * k60Hz, k60Hz, 60, false, nullptr, 6));
+}
+
 } // namespace android::surfaceflinger
