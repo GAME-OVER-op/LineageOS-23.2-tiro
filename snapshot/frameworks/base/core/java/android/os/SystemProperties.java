@@ -105,18 +105,35 @@ public class SystemProperties {
         return native_get(key, "");
     }
 
+    @FastNative
+    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P)
     private static native String native_get(String key, String def);
+    @FastNative
+    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P)
     private static native int native_get_int(String key, int def);
+    @FastNative
+    @UnsupportedAppUsage
     private static native long native_get_long(String key, long def);
+    @FastNative
+    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P)
     private static native boolean native_get_boolean(String key, boolean def);
 
+    @FastNative
     private static native long native_find(String name);
+    @FastNative
     private static native String native_get(long handle);
+    @CriticalNative
     private static native int native_get_int(long handle, int def);
+    @CriticalNative
     private static native long native_get_long(long handle, long def);
+    @CriticalNative
     private static native boolean native_get_boolean(long handle, boolean def);
 
-    private static native void native_set(String key, String val);
+    // _NOT_ FastNative: native_set performs IPC and can block
+    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P)
+    private static native void native_set(String key, String def);
+
+    @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P)
     private static native void native_add_change_callback();
     private static native void native_report_sysprop_change();
 
@@ -131,7 +148,7 @@ public class SystemProperties {
     @SystemApi
     public static String get(@NonNull String key) {
         if (TRACK_KEY_ACCESS) onKeyAccess(key);
-        return native_get(key, "");
+        return native_get(key);
     }
 
     /**
