@@ -35,6 +35,7 @@
     <string name="frame_generation_app_default">По умолчанию</string>
     <string name="frame_generation_app_off">Выкл.</string>
     <string name="frame_generation_app_on">Вкл.</string>
+    <string name="frame_generation_app_video">Только видео</string>
     <string name="frame_generation_app_summary">%1$s · %2$s</string>
     <string name="frame_generation_app_inherits">По умолчанию (%1$s)</string>
     <string name="frame_generation_explanation">Промежуточные кадры добавляются, когда экран успевает их показать. Лимит кадров не меняет частоту обновления экрана. HDR и защищённое видео воспроизводятся без интерполяции.</string>

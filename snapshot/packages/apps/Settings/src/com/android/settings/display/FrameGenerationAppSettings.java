@@ -21,6 +21,7 @@ import static com.android.settings.display.FrameGenerationStore.APP_AUTO;
 import static com.android.settings.display.FrameGenerationStore.APP_DEFAULT;
 import static com.android.settings.display.FrameGenerationStore.APP_OFF;
 import static com.android.settings.display.FrameGenerationStore.APP_ON;
+import static com.android.settings.display.FrameGenerationStore.APP_VIDEO;
 import static com.android.settings.display.FrameGenerationStore.DEFAULT_MODE;
 
 import android.app.Dialog;
@@ -67,7 +68,7 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
     private static final String TAG = "FrameGenerationAppSettings";
     private static final String MODE_DIALOG = "app_mode";
     private static final String QUERY = "query";
-    private static final int[] MODES = {APP_OFF, APP_ON, APP_AUTO};
+    private static final int[] MODES = {APP_OFF, APP_ON, APP_VIDEO, APP_AUTO};
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
     private final Map<String, Preference> mAppRows = new LinkedHashMap<>();
@@ -269,7 +270,7 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
             final Preference row = app.getValue();
             // The backing map is already sorted by localized label. Active overrides first,
             // then explicit exclusions, then inherited/default policy; search keeps this order.
-            final int group = mode == APP_AUTO || mode == APP_ON ? 0
+            final int group = mode == APP_AUTO || mode == APP_ON || mode == APP_VIDEO ? 0
                     : mode == APP_OFF ? 1 : 2;
             row.setOrder(group * appCount + index++);
             final String modeSummary = mode == APP_DEFAULT
@@ -323,6 +324,7 @@ public class FrameGenerationAppSettings extends SettingsPreferenceFragment {
         return switch (mode) {
             case APP_OFF -> R.string.frame_generation_app_off;
             case APP_ON -> R.string.frame_generation_app_on;
+            case APP_VIDEO -> R.string.frame_generation_app_video;
             case APP_AUTO -> R.string.frame_generation_auto;
             default -> R.string.frame_generation_app_default;
         };

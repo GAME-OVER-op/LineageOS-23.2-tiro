@@ -33,8 +33,9 @@ namespace android {
 struct FrameGenerationPolicy {
     static constexpr int32_t kModeOff = -1;
     static constexpr int32_t kModeNotSelected = 0;
-    static constexpr int32_t kModeVideo = 1;
+    static constexpr int32_t kModeVideo = 1; // Video only: codec-tagged video layers.
     static constexpr int32_t kModeAuto = 2;
+    static constexpr int32_t kModeOn = 3;
     static constexpr size_t kMaxEntries = AID_APP_END - AID_APP_START + 1;
 
     bool enabled = false;
@@ -67,13 +68,24 @@ struct FrameGenerationPolicy {
             const auto uid = static_cast<uid_t>(uids[i]);
             const int32_t mode = modes[i];
             if (uids[i] < 0 || !isAppUidForUser(uid, currentUserId) ||
-                (mode != kModeOff && mode != kModeVideo && mode != kModeAuto) ||
+                (mode != kModeOff && mode != kModeVideo && mode != kModeAuto && mode != kModeOn) ||
                 !overrides->try_emplace(uid, mode).second) {
                 return std::nullopt;
             }
         }
         policy.mModes = std::move(overrides);
         return policy;
+    }
+
+    // Modes that may interpolate any moving layer of the app, not just codec output.
+    static bool coversAllContent(int32_t mode) { return mode == kModeAuto || mode == kModeOn; }
+
+    // The longest source interval, in display ticks, for which a ready original may be held
+    // until the midpoint. Zero keeps the conservative half-refresh/buffered-video rule.
+    static int maxDeferredSpan(int32_t mode) {
+        // Video-only needs the same bounded two-refresh hold as Auto so a 30 FPS
+        // codec stream can still reach 3/4 at 120 Hz.
+        return mode == kModeOn ? 6 : (mode == kModeAuto || mode == kModeVideo ? 4 : 0);
     }
 
     int32_t modeForUid(uid_t uid) const {

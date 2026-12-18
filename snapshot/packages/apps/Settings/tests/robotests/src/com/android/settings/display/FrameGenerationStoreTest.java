@@ -20,6 +20,7 @@ import static com.android.settings.display.FrameGenerationStore.APP_AUTO;
 import static com.android.settings.display.FrameGenerationStore.APP_DEFAULT;
 import static com.android.settings.display.FrameGenerationStore.APP_OFF;
 import static com.android.settings.display.FrameGenerationStore.APP_ON;
+import static com.android.settings.display.FrameGenerationStore.APP_VIDEO;
 import static com.android.settings.display.FrameGenerationStore.getAppMode;
 import static com.android.settings.display.FrameGenerationStore.parseAppModes;
 import static com.android.settings.display.FrameGenerationStore.updateAppModes;
@@ -58,6 +59,10 @@ public class FrameGenerationStoreTest {
         assertEquals("{\"com.example.first\":-1,\"com.example.second\":3}", serialized);
         assertEquals(APP_OFF, getAppMode(parseAppModes(serialized), FIRST_APP));
         assertEquals(APP_ON, getAppMode(parseAppModes(serialized), SECOND_APP));
+
+        final String video = updateAppModes(modes, FIRST_APP, APP_VIDEO);
+        assertEquals("{\"com.example.first\":1}", video);
+        assertEquals(APP_VIDEO, getAppMode(parseAppModes(video), FIRST_APP));
 
         final String updated = updateAppModes(modes, FIRST_APP, APP_AUTO);
         assertEquals(APP_AUTO, getAppMode(parseAppModes(updated), FIRST_APP));

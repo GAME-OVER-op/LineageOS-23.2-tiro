@@ -19,6 +19,7 @@ package com.android.server.display;
 import static com.android.server.display.FrameGenerationPolicy.MODE_AUTO;
 import static com.android.server.display.FrameGenerationPolicy.MODE_OFF;
 import static com.android.server.display.FrameGenerationPolicy.MODE_ON;
+import static com.android.server.display.FrameGenerationPolicy.MODE_VIDEO;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -66,7 +67,7 @@ public class FrameGenerationPolicyTest {
     public void parsesOnlySupportedIntegerModes() throws IOException {
         assertEquals(Map.of(), FrameGenerationPolicy.parseAppModes(null));
         assertEquals(Map.of(), FrameGenerationPolicy.parseAppModes("{}"));
-        assertEquals(Map.of("pkg.off", MODE_OFF, "pkg.video", MODE_AUTO, "pkg.auto", MODE_AUTO),
+        assertEquals(Map.of("pkg.off", MODE_OFF, "pkg.video", MODE_VIDEO, "pkg.auto", MODE_AUTO),
                 FrameGenerationPolicy.parseAppModes("""
                         {"pkg.off":-1,"pkg.string":"1","pkg.null":null,"pkg.video":1,
                          "pkg.float":2.0,"pkg.default":0,"pkg.list":[2],"pkg.auto":2}
