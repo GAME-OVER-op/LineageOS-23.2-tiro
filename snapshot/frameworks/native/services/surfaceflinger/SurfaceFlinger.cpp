@@ -2875,6 +2875,14 @@ bool SurfaceFlinger::updateLayerSnapshots(VsyncId vsyncId, nsecs_t frameTimeNs,
 
 using FrameGenEvent = surfaceflinger::FrameGenerationEvent;
 
+// Video decoders emit these formats. A camera preview shares them but is excluded
+// by usage at each caller; a plain RGB buffer is never treated as video here.
+static bool frameGenerationYuvFormat(int32_t format) {
+    return format == HAL_PIXEL_FORMAT_YV12 || format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
+            format == HAL_PIXEL_FORMAT_YCrCb_420_SP || format == HAL_PIXEL_FORMAT_YCbCr_422_SP ||
+            format == HAL_PIXEL_FORMAT_YCbCr_422_I;
+}
+
 std::optional<ui::LayerStack> SurfaceFlinger::getFrameGenerationLayerStack(PhysicalDisplayId id,
                                                                          FrameGenEvent* why) {
     Mutex::Autolock lock(mStateLock);
@@ -2961,11 +2969,12 @@ void SurfaceFlinger::chooseFrameGenerationContent() {
     for (const auto& [sequence, h] : mFrameGenerationHistory) {
         const auto mode = commit.policy.modeForUid(h.uid);
         if (mode <= FrameGenerationPolicy::kModeNotSelected ||
-            (!FrameGenerationPolicy::coversAllContent(mode) && !h.codecTagged) ||
+            (!FrameGenerationPolicy::coversAllContent(mode) && !h.codecTagged &&
+             !h.content.bufferedVideo()) ||
             commit.present < h.retryAfter) continue;
         const auto sourceInterval = h.cadence.sourceInterval();
         if (commit.policy.maxFps > 0 && sourceInterval > 0 &&
-            sourceInterval * commit.policy.maxFps <= 1'010'000'000) continue;
+            sourceInterval * commit.policy.maxFps <= 1'310'000'000) continue;
         const auto score = h.content.priority(commit.present, commit.period);
         if (score <= 0 || h.visibleArea <= 0) continue;
         const auto rank = h.submitted.selectionRank(h.deferredPair, commit.present, commit.period, score);
@@ -3140,10 +3149,14 @@ std::optional<SurfaceFlinger::FrameGenerationSource> SurfaceFlinger::getFrameGen
     const auto& prev = snapshot->externalTexture;
     const auto& incoming = next.externalTexture;
     const auto usage = incoming->getUsage();
+    // Video-only mode trusts the codec tag and an actual video buffer format, which the
+    // content tracker already ranks; a plain RGB update is never interpolated here.
+    const bool yuvBuffer = frameGenerationYuvFormat(incoming->getPixelFormat()) &&
+            !(usage & GRALLOC_USAGE_HW_CAMERA_WRITE);
     const auto& bufferInfo = legacy->second->mBufferInfo;
     const auto producer = legacy->second->getDrawingState().producerId;
     const auto pairStatus = [&]() FTL_FAKE_GUARD(kMainThreadContext) {
-        if (!video && !FrameGenerationPolicy::coversAllContent(mode)) return FrameGenEvent::VideoOnly;
+        if (!video && !yuvBuffer && !FrameGenerationPolicy::coversAllContent(mode)) return FrameGenEvent::VideoOnly;
         if (!requested->isSimpleBufferUpdate(state)) return FrameGenEvent::ComplexBufferUpdate;
         if (!bufferInfo.mBuffer || bufferInfo.mFrameNumber != snapshot->frameNumber ||
             bufferInfo.mBuffer->getId() != prev->getId() || !requested->bufferData ||
@@ -3248,7 +3261,8 @@ bool SurfaceFlinger::deferFrameGenerationBuffer(const TransactionHandler::Transa
                                               commit.period);
     const int ticks = why == FrameGenEvent::UsablePair ? history.cadence.deferredTicks(
             commit.present, commit.period, commit.policy.maxFps, history.content.bufferedVideo(), &why,
-            FrameGenerationPolicy::maxDeferredSpan(commit.policy.modeForUid(history.uid))) : 0;
+            FrameGenerationPolicy::maxDeferredSpan(commit.policy.modeForUid(history.uid)),
+            history.heldStreak) : 0;
     if (!ticks) {
         mFrameGenerationDiagnostics.note(candidate->sequence, why);
         ++mFrameGenerationNoSlot;
@@ -3338,6 +3352,13 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
         }
         const bool deferred = current == history.deferredPair.next && history.deferredAt > 0 &&
                 present >= history.deferredAt && present <= history.deferredUntil + period / 3;
+        // Track whether holds are actually running: presenting one original straight
+        // between held frames collapses its display gap and reads as a jolt.
+        if (deferred) {
+            history.heldStreak = present - history.deferredAt > period / 2;
+        } else if (snapshot.frameNumber > history.deferredPair.next.frame) {
+            history.heldStreak = false;
+        }
         if (snapshot.frameNumber != history.observedFrame) {
             history.observedFrame = snapshot.frameNumber;
             history.actualOriginalSlot = present;
@@ -3347,9 +3368,7 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
                 requested->bufferData->frameNumber == snapshot.frameNumber &&
                 requested->bufferData->flags.test(BufferData::BufferDataChange::frameGenerationVideo);
         const auto format = snapshot.externalTexture->getPixelFormat();
-        const bool yuv = (format == HAL_PIXEL_FORMAT_YV12 || format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
-                          format == HAL_PIXEL_FORMAT_YCrCb_420_SP || format == HAL_PIXEL_FORMAT_YCbCr_422_SP ||
-                          format == HAL_PIXEL_FORMAT_YCbCr_422_I) &&
+        const bool yuv = frameGenerationYuvFormat(format) &&
                 !(snapshot.externalTexture->getUsage() & GRALLOC_USAGE_HW_CAMERA_WRITE);
         history.uid = uid;
         history.content.observe(snapshot.frameNumber, deferred ? history.deferredAt : present, period,
@@ -3367,14 +3386,22 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
             diag->stable = history.cadence.stableSamples();
         }
     });
-    std::erase_if(mFrameGenerationHistory,
-                  [present](const auto& entry) { return entry.second.lastSeen != present; });
+    // A short occlusion (dialog, popup) must not discard the learned cadence; keep
+    // entries for a few periods before considering a layer really gone.
+    std::erase_if(mFrameGenerationHistory, [present, period](const auto& entry) {
+        return entry.second.lastSeen != present && present - entry.second.lastSeen > 3 * period;
+    });
     const auto activeMode = commit.policy.modeForUid(mFrameGenerationSession.window()->uid);
     // In Auto the request belongs to the foreground app, even when it is temporarily static
     // or running natively at the current 60 Hz. Do not gate on successful inserts or touch.
+    // The panel vote follows what can actually be interpolated here: a tagged layer must
+    // be visible, and Video-only also counts video the content tracker inferred.
     const bool usableContent = FrameGenerationPolicy::coversAllContent(activeMode) ||
             std::any_of(mFrameGenerationHistory.begin(), mFrameGenerationHistory.end(),
-                        [](const auto& entry) { return entry.second.codecTagged; });
+                        [](const auto& entry) {
+                            return (entry.second.codecTagged && entry.second.visibleArea > 0) ||
+                                    entry.second.content.bufferedVideo();
+                        });
     updateFrameGenerationRefresh(mFrameGenerationSession.wantsRefresh(
             activeMode > FrameGenerationPolicy::kModeNotSelected, usableContent));
     if (commit.boundary) {
@@ -3393,11 +3420,12 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
         if (!source.orderedReadFence || commit.missed) return;
         // Advance on the same real A..B using the first submission's deadline. A late
         // ready original uses only its previously granted hold; never extend that window.
+        const bool relaxedPhase = h.content.bufferedVideo();
         const auto requested = source.pair == h.deferredPair && h.deferredAt > 0
                 ? h.cadence.heldFraction(present, h.deferredAt, source.holdUntil, period,
-                                         commit.policy.maxFps)
+                                         commit.policy.maxFps, relaxedPhase)
                 : h.cadence.fraction(present, source.holdUntil, period, commit.policy.maxFps,
-                                     nullptr, h.actualOriginalSlot);
+                                     nullptr, h.actualOriginalSlot, relaxedPhase);
         const auto [fraction, repeat] = h.submitted.nextPhase(requested);
         source.fraction = fraction;
         source.repeat = repeat;
@@ -3464,7 +3492,8 @@ bool SurfaceFlinger::updateFrameGeneration(PhysicalDisplayId id) {
         }
         candidate->fraction = history.cadence.fraction(present, nextPresent, period,
                                                        commit.policy.maxFps, &why,
-                                                       history.actualOriginalSlot);
+                                                       history.actualOriginalSlot,
+                                                       history.content.bufferedVideo());
         candidate->holdUntil = nextPresent;
         if (candidate->fraction <= 0.f) {
             mFrameGenerationDiagnostics.note(candidate->sequence, why);

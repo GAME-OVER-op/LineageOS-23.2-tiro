@@ -189,7 +189,7 @@ TEST(FrameGenerationCadenceTest, DefersAtHalfRefreshOnly) {
     EXPECT_FALSE(thirtyAt120.canDeferForMidpoint(last + 4 * k120Hz, k120Hz, 120));
 }
 
-TEST(FrameGenerationCadenceTest, OnlyBuffered30On120CanDeferByTwoTicks) {
+TEST(FrameGenerationCadenceTest, ThirtyOn120DefersByTwoTicks) {
     constexpr int64_t last = 1'000'000'000;
     const auto half = stableCadence(k120Hz, 2, last);
     EXPECT_EQ(1, half.deferredTicks(last + 2 * k120Hz, k120Hz, 120, false));
@@ -197,8 +197,9 @@ TEST(FrameGenerationCadenceTest, OnlyBuffered30On120CanDeferByTwoTicks) {
     auto quarter = stableCadence(k120Hz, 4, last);
     const auto due = last + 4 * k120Hz;
     auto why = FrameGenerationEvent::UsablePair;
-    EXPECT_EQ(0, quarter.deferredTicks(due, k120Hz, 120, false, &why));
-    EXPECT_EQ(FrameGenerationEvent::NotHalfRefresh, why);
+    // The slow-source budget on a 120 Hz panel holds the two-tick midpoint for a
+    // 30 Hz source with or without an explicit buffering vote; the cap still binds.
+    EXPECT_EQ(2, quarter.deferredTicks(due, k120Hz, 120, false));
     EXPECT_EQ(2, quarter.deferredTicks(due, k120Hz, 60, true));
     EXPECT_EQ(2, quarter.deferredTicks(due, k120Hz, 120, true));
     EXPECT_EQ(0, quarter.deferredTicks(due, k120Hz, 59, true, &why));
@@ -208,10 +209,22 @@ TEST(FrameGenerationCadenceTest, OnlyBuffered30On120CanDeferByTwoTicks) {
     const auto fifteen = stableCadence(k60Hz, 4, last);
     EXPECT_EQ(0, fifteen.deferredTicks(last + 4 * k60Hz, k60Hz, 60, true));
     const auto film = stableCadence(k120Hz, 5, last);
-    EXPECT_EQ(0, film.deferredTicks(last + 5 * k120Hz, k120Hz, 120, true));
+    EXPECT_EQ(2, film.deferredTicks(last + 5 * k120Hz, k120Hz, 120, true));
     quarter.observe(6, due + k120Hz, k120Hz); // Need clean cadence again to hold a ready frame.
     EXPECT_EQ(0, quarter.deferredTicks(due + 5 * k120Hz, k120Hz, 60, true, &why));
     EXPECT_EQ(FrameGenerationEvent::CadenceUnstable, why);
+}
+
+TEST(FrameGenerationCadenceTest, AnOngoingHoldSurvivesOneJitteredInterval) {
+    constexpr int64_t last = 1'000'000'000;
+    auto quarter = stableCadence(k120Hz, 4, last);
+    quarter.observe(6, last + 5 * k120Hz, k120Hz); // One jittered interval breaks the 3-window.
+    auto why = FrameGenerationEvent::UsablePair;
+    EXPECT_EQ(0, quarter.deferredTicks(last + 9 * k120Hz, k120Hz, 120, true, &why));
+    EXPECT_EQ(FrameGenerationEvent::CadenceUnstable, why);
+    // While a hold run is in progress the same rhythm still holds: the release stays
+    // bounded by the same gap limit and the phase check still gates it.
+    EXPECT_EQ(2, quarter.deferredTicks(last + 9 * k120Hz, k120Hz, 120, true, &why, 0, true));
 }
 
 TEST(FrameGenerationCadenceTest, ReacquiresAfterFrameDiscontinuityOrSourceRateChange) {
@@ -326,22 +339,51 @@ TEST(FrameGenerationDiagnosticsTest, ReportsDistinctTimingRejections) {
     EXPECT_EQ(FrameGenerationEvent::PredictionPhase, why);
 }
 
+TEST(FrameGenerationCadenceTest, SlowSourcesUseBoundedInsertionBudget) {
+    constexpr int64_t last = 1'000'000'000;
+    // 10 fps on a 120 Hz panel: 12 slots per original, but only 3 phases
+    // (~30 fps) instead of filling all 12 slots.
+    const auto ten = stableCadence(k120Hz, 12, last);
+    for (int step = 1; step < 12; ++step) {
+        const auto present = last + step * k120Hz;
+        const auto next = last + 12 * k120Hz;
+        const float value = ten.fraction(present, next, k120Hz, 120);
+        EXPECT_LE(value, 1.f) << step;
+        // Only steps 4 and 8 are emitted: 10 fps -> ~30 fps (3 phases per original).
+        EXPECT_FLOAT_EQ(step % 4 == 0 ? static_cast<float>(step) / 12.f : 0.f, value) << step;
+    }
+    // 24 fps still uses the regular four-tick spacing.
+    const auto twentyFour = stableCadence(k120Hz, 5, last);
+    EXPECT_FLOAT_EQ(.4f, twentyFour.fraction(last + 2 * k120Hz, last + 5 * k120Hz, k120Hz, 120));
+    // 20 fps on 120 Hz is budgeted to four distinct outputs with even two-tick
+    // spacing, not to a phase on every panel slot.
+    const auto twenty = stableCadence(k120Hz, 6, last);
+    for (int step = 1; step < 6; ++step) {
+        const float value = twenty.fraction(last + step * k120Hz, last + 6 * k120Hz, k120Hz, 120);
+        EXPECT_FLOAT_EQ(step % 2 == 0 ? static_cast<float>(step) / 6.f : 0.f, value) << step;
+    }
+}
 } // namespace
+
 TEST(FrameGenerationCadenceTest, SelectedAppsMayHoldAnyUniformRhythmWithinTheSourceGap) {
     constexpr int64_t last = 1'000'000'000;
     for (int span : {3, 4, 5, 6}) {
         const auto cadence = stableCadence(k120Hz, span, last);
         const auto due = last + span * k120Hz;
-        EXPECT_EQ(span == 4 ? 2 : 0, cadence.deferredTicks(due, k120Hz, 120, true)) << span;
-        EXPECT_EQ(0, cadence.deferredTicks(due, k120Hz, 120, false, nullptr, span - 1)) << span;
+        // On a 120 Hz panel the slow-source budget already holds these midpoints; the
+        // explicit span grant matters for slower sources and other panel rates.
+        EXPECT_EQ(span / 2, cadence.deferredTicks(due, k120Hz, 120, true)) << span;
+        EXPECT_EQ(span / 2, cadence.deferredTicks(due, k120Hz, 120, false, nullptr, span - 1)) << span;
         EXPECT_EQ(span / 2, cadence.deferredTicks(due, k120Hz, 120, false, nullptr, span)) << span;
     }
     // 20 FPS at 60 Hz would hold B for 50 ms; still within the 85 ms gap limit.
     const auto slow = stableCadence(k60Hz, 3, last);
     EXPECT_EQ(1, slow.deferredTicks(last + 3 * k60Hz, k60Hz, 60, false, nullptr, 6));
-    // 15 FPS at 60 Hz would release B 100 ms after A: never held.
+    // 15 FPS at 60 Hz releases B 100 ms after A: within the 130 ms gap limit, held by
+    // an explicit grant and rejected without one.
     const auto tooSlow = stableCadence(k60Hz, 4, last);
-    EXPECT_EQ(0, tooSlow.deferredTicks(last + 4 * k60Hz, k60Hz, 60, false, nullptr, 6));
+    EXPECT_EQ(2, tooSlow.deferredTicks(last + 4 * k60Hz, k60Hz, 60, false, nullptr, 6));
+    EXPECT_EQ(0, tooSlow.deferredTicks(last + 4 * k60Hz, k60Hz, 60, false));
 }
 
 } // namespace android::surfaceflinger

@@ -1697,6 +1697,9 @@ private:
         surfaceflinger::FrameGenerationPairId deferredPair{};
         nsecs_t deferredAt = 0;
         nsecs_t deferredUntil = 0;
+        // Set while the previous original was actually released a hold late; the next
+        // original defers too, so the display rhythm never alternates hold/skip.
+        bool heldStreak = false;
         uint64_t observedFrame = 0;
         nsecs_t actualOriginalSlot = 0;
         bool codecTagged = false;

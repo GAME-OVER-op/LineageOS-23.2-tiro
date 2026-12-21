@@ -83,9 +83,9 @@ struct FrameGenerationPolicy {
     // The longest source interval, in display ticks, for which a ready original may be held
     // until the midpoint. Zero keeps the conservative half-refresh/buffered-video rule.
     static int maxDeferredSpan(int32_t mode) {
-        // Video-only needs the same bounded two-refresh hold as Auto so a 30 FPS
-        // codec stream can still reach 3/4 at 120 Hz.
-        return mode == kModeOn ? 6 : (mode == kModeAuto || mode == kModeVideo ? 4 : 0);
+        // Bounded hold in 120 Hz vblank slots. Slow sources (10-24 fps) need a
+        // longer window; the cadence tracker still requires uniform intervals.
+        return mode == kModeOn ? 12 : (mode == kModeAuto || mode == kModeVideo ? 8 : 0);
     }
 
     int32_t modeForUid(uid_t uid) const {

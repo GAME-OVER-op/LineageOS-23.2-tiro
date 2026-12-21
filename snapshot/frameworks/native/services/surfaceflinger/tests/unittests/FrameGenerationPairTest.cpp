@@ -192,7 +192,8 @@ TEST(FrameGenerationPairTest, LateOnlyThirtyUsesBothHeldTicksAt120ButJustOnePhas
                                                   Event::ReadyHead, false, false));
         const auto hold = cadence.deferredTicks(due, kTick, cap, true) * kTick;
         ASSERT_EQ(2 * kTick, hold);
-        EXPECT_EQ(0, cadence.deferredTicks(due, kTick, cap, false)); // No game hold.
+        // The slow-source budget holds the same midpoint without an explicit vote.
+        EXPECT_EQ(hold, cadence.deferredTicks(due, kTick, cap, false) * kTick);
         phase.recordSubmission(kAB, due, due + hold, .5f, &first, false);
         const auto now = due + kTick;
         const auto decision = phase.decide(kAB, &first, true, false, now, kTick,

@@ -63,7 +63,7 @@ struct FrameGenerationContent {
     bool bufferedVideo() const { return mMoving && mArea > 0 && (mTagged || mYuv); }
 
 private:
-    static constexpr int64_t kMaxInterval = 85'000'000; // Same source gap limit as cadence.
+    static constexpr int64_t kMaxInterval = 130'000'000; // Allow ~10 fps sources.
 
     bool samePeriod(int64_t period) const {
         return mPeriod > 0 && period > 0 && std::abs(period - mPeriod) <= mPeriod / 50;

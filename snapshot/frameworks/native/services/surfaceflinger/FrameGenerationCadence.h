@@ -30,7 +30,8 @@ public:
     }
 
     float fraction(int64_t present, int64_t next, int64_t period, int maxFps,
-                   FrameGenerationEvent* why = nullptr, int64_t actualOriginal = 0) const {
+                   FrameGenerationEvent* why = nullptr, int64_t actualOriginal = 0,
+                   bool relaxedPhase = false) const {
         const auto reject = [why](FrameGenerationEvent reason) {
             if (why) *why = reason;
             return 0.f;
@@ -49,11 +50,19 @@ public:
         if (slots < 2 || step < 1 || step >= slots) {
             return reject(FrameGenerationEvent::SlotRatio);
         }
-        if (std::abs(present - mPresent - step * period) > period / 3) {
+        if (std::abs(present - mPresent - step * period) > period / (relaxedPhase ? 2 : 3)) {
             return reject(FrameGenerationEvent::SlotPhase);
         }
         // Fill the confirmed A..B interval on the display grid. Space distinct outputs
         // (including both originals) by at least the ceiling's minimum tick count.
+        // Use a bounded insertion budget for very slow sources: the target is a smooth
+        // multiple of the source (10->30, 12->~48) instead of forcing every panel slot
+        // up to 120, which would need too many phases from one original and looks worse.
+        const int insertionLimit = insertionBudget(slots, period);
+        // For slow sources the budget is a cap on distinct outputs, not on the
+        // spacing: only show a phase at every ceil(slots/insertionLimit) ticks.
+        const bool budgeted = insertionLimit < slots && insertionLimit > 0;
+        const int budgetStep = budgeted ? (slots + insertionLimit - 1) / insertionLimit : 1;
         for (int spacing = 1; spacing <= slots / 2; ++spacing) {
             if (!underCap(spacing, period, maxFps)) continue;
             // A previously held A can latch later than its nominal cadence anchor.
@@ -61,7 +70,8 @@ public:
                 ticks(present - actualOriginal, period) < spacing)) {
                 return reject(FrameGenerationEvent::OriginalProtectedSlot);
             }
-            if (step % spacing == 0 && slots - step >= spacing) {
+            if (step % spacing == 0 && slots - step >= spacing &&
+                (!budgeted || step % budgetStep == 0)) {
                 return static_cast<float>(step) / static_cast<float>(slots);
             }
             break;
@@ -103,7 +113,8 @@ public:
     }
 
     int deferredTicks(int64_t present, int64_t period, int maxFps, bool bufferedVideo,
-                      FrameGenerationEvent* why = nullptr) const {
+                      FrameGenerationEvent* why = nullptr, int maxSpan = 0,
+                      bool continuingHold = false) const {
         const auto reject = [why](FrameGenerationEvent reason) {
             if (why) *why = reason;
             return 0;
@@ -111,16 +122,37 @@ public:
         if (!sameDisplayPeriod(period)) return reject(FrameGenerationEvent::CadencePeriod);
         if (!mLength) return reject(FrameGenerationEvent::CadenceUnstable);
         const int span = ticks(mCycle[0], period);
-        if (mLength != 1 || (span != 2 && !(span == 4 && bufferedVideo && near120Hz(period)))) {
-            return reject(FrameGenerationEvent::NotHalfRefresh);
+        const bool halfRefresh = span == 2 || (span == 4 && bufferedVideo && near120Hz(period));
+        // A selected app may opt into holding any uniform rhythm, as long as the held original
+        // is still released within the same source gap limit used everywhere else.
+        const bool uniform = span >= 2 && span <= maxSpan &&
+                static_cast<int64_t>(span + span / 2) * period <= kMaxGap;
+        if (mLength != 1 || !(halfRefresh || uniform)) {
+            // Slow 120 Hz sources (e.g. 10 fps = 12 ticks) may hold the midpoint
+            // when the caller grants a matching budget; keep the regular path strict.
+            const bool slowBudget = near120Hz(period) && span >= 2 &&
+                    span <= insertionBudget(span, period) * 2 &&
+                    static_cast<int64_t>(span + span / 2) * period <= kMaxGap;
+            // An ongoing hold run stays consistent even when one sampled interval drifts:
+            // flipping between hold and straight presentation every other frame is exactly
+            // the display-rhythm judder this avoids.
+            if (!slowBudget && !(continuingHold && mLength > 0)) {
+                return reject(FrameGenerationEvent::NotHalfRefresh);
+            }
         }
-        // Retaining a model through jitter is useful for lookahead, but holding a
-        // ready buffer requires three consecutive clean intervals at that rate.
-        for (size_t i = 0; i < 3; ++i) {
-            if (mHistory[i].slots != span) return reject(FrameGenerationEvent::CadenceUnstable);
+        // Retaining a model through jitter is useful for lookahead, but starting a hold
+        // requires three consecutive clean intervals at that rate.
+        if (!continuingHold) {
+            for (size_t i = 0; i < 3; ++i) {
+                if (mHistory[i].slots != span) return reject(FrameGenerationEvent::CadenceUnstable);
+            }
         }
-        if (present <= mPresent || std::abs(present - mPresent - mCycle[0]) > period / 3 ||
-            std::abs(present - mPresent - span * period) > period / 3) {
+        // Codec latches routinely land between a third and half a period off the expected
+        // slot. A buffered video tolerates that; the timing error of a relaxed phase is
+        // smaller than the alternative, which is dropping the phase entirely.
+        const int64_t phaseTolerance = bufferedVideo ? period / 2 : period / 3;
+        if (present <= mPresent || std::abs(present - mPresent - mCycle[0]) > phaseTolerance ||
+            std::abs(present - mPresent - span * period) > phaseTolerance) {
             return reject(FrameGenerationEvent::PredictionPhase);
         }
         if (!underCap(span / 2, period, maxFps)) return reject(FrameGenerationEvent::FpsCap);
@@ -131,14 +163,15 @@ public:
     // back to its nominal source slot when selecting phases. For 30 on 120 the
     // existing two-tick hold can show .5, .75, B; at a 60 ceiling it holds .5.
     float heldFraction(int64_t present, int64_t nominal, int64_t release, int64_t period,
-                       int maxFps) const {
+                       int maxFps, bool relaxedPhase = false) const {
         if (nominal <= 0 || present < nominal || present >= release) return 0.f;
-        return fraction(present - (release - nominal), nominal, period, maxFps);
+        return fraction(present - (release - nominal), nominal, period, maxFps, nullptr, 0,
+                        relaxedPhase);
     }
 
 private:
-    static constexpr int64_t kMaxGap = 85'000'000;
-    static constexpr int kMaxCycle = 5; // e.g. 50 on 120: 2, 2, 3, 2, 3
+    static constexpr int64_t kMaxGap = 130'000'000; // Allow ~10 fps sources (12 ticks at 120 Hz).
+    static constexpr int kMaxCycle = 12; // Slow sources need a longer learned rhythm.
 
     static int ticks(int64_t delta, int64_t period) {
         return static_cast<int>((delta + period / 2) / period);
@@ -157,6 +190,17 @@ private:
         return rate * (period + 1) >= 1'000'000'000;
     }
 
+    // Maximum distinct outputs generated from one original on a 120 Hz panel.
+    // A slower source gets fewer, evenly spaced phases: 10 fps -> 30, 12 fps -> ~48,
+    // 30 fps -> 120. Keep 60 Hz panels unchanged; there a 2-tick source is at the cap.
+    static int insertionBudget(int slots, int64_t period) {
+        if (!near120Hz(period)) return slots;
+        if (slots >= 12) return 3; // 10 fps and slower: target ~30 fps.
+        if (slots >= 10) return 4; // 12 fps: ~48.
+        if (slots >= 6) return 4;  // 13-20 fps: ~40-80 with even spacing.
+        return slots;              // 24 fps and faster: keep existing behavior.
+    }
+
     int64_t anchored(int64_t delta) const {
         return mPresent <= std::numeric_limits<int64_t>::max() - delta ? mPresent + delta : 0;
     }
@@ -168,7 +212,7 @@ private:
 
     void sample(int64_t delta, int64_t period) {
         const int slots = ticks(delta, period);
-        if (slots < 1 || slots > 6) {
+        if (slots < 1 || slots > 12) {
             resetSamples();
             return;
         }
