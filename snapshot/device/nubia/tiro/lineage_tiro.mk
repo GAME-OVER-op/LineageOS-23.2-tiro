@@ -4,6 +4,10 @@
 #
 
 # Inherit from those products. Most specific first.
+# The SoC cannot execute ARM32 natively (no AArch32 state in the cores):
+# keep the primary zygote 64-bit; the tango module supplies a translated
+# 32-bit runtime built from the 2nd-arch libraries.
+ZYGOTE_FORCE_64 := true
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/full_base_telephony.mk)
 
