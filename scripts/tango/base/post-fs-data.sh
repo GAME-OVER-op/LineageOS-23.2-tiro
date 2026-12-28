@@ -2,6 +2,9 @@
 MODDIR=${0%/*}
 LOG=/data/adb/tango-boot.log
 
+# WALT: отключить панику на 32-битных задачах (иначе sched-walt.ko BUG() -> ZTE dump mode)
+echo 0 > /proc/sys/walt/panic_on_walt_bug 2>/dev/null || true
+
 # ===== Tango boot watchdog =====
 # При каждом старте создаём файл состояния в каталоге модуля. Фоновый цикл
 # удаляет его после sys.boot_completed=1. Если предыдущая загрузка не дошла
@@ -83,6 +86,7 @@ if [ -f "$LC" ]; then
         -e '/^namespace\.com_android_art\.permitted\.paths = /a namespace.com_android_art.permitted.paths += /system_ext/bin/t32/runtime/apex/com.android.art/lib' \
         -e 's|^namespace\.com_android_art\.link\.default\.shared_libs = |namespace.com_android_art.link.default.shared_libs = libart.so:libartbase.so:libopenjdkjvm.so:libopenjdk.so:libdexfile.so:libprofile.so:libnativeloader.so:libnativebridge.so:libsigchain.so:libnativehelper.so:libicu_jni.so:libicuuc.so:libicui18n.so:libicu.so:libandroidio.so:libexpat.so:libc++.so:libjavacore.so:|g' \
         -e 's|^namespace.default.link.com_android_i18n.shared_libs = |namespace.default.link.com_android_i18n.shared_libs = libicu_jni.so:|' \
+        -e 's|^namespace\.\([a-z_0-9]*\)\.search\.paths = /apex/|namespace.\1.search.paths = /system/\${LIB}:/apex/|g' \
         "$LC" > "$LCT" 2>>"$LC_LOG"
     chcon u:object_r:linkerconfig_file:s0 "$LCT" 2>/dev/null || true
     /system/bin/mount -o bind "$LCT" "$LC" >>"$LC_LOG" 2>&1

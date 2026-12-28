@@ -7,7 +7,7 @@ import os, shutil, subprocess, sys
 SRC = "/mnt/axion-src/lineage-tiro-23.2/source/out/target/product/tiro"
 WORK = "/mnt/axion-build/lineage-tiro-23.2/tango-work/work"
 BASE = "/mnt/axion-build/lineage-tiro-23.2/tango-work/base"
-OUT = "/mnt/axion-build/lineage-tiro-23.2/tiro-tango-clean-donor-20261221.zip"
+OUT = "/mnt/axion-build/lineage-tiro-23.2/tiro-tango-clean-donor-20261228.zip"
 RT = os.path.join(WORK, "system/system_ext/bin/t32/runtime")
 
 def sh(cmd):
@@ -55,6 +55,17 @@ for tree in (os.path.join(WORK, "system/lib"), os.path.join(RT, "system/lib")):
                 print("донор-экстра:", f)
             except OSError as e:
                 print("пропуск:", f, e)
+
+# 1b+) донорская libjavacrypto.so не годится: она под их conscrypt-java, а наши
+#      классы (boot-classpath) объявляют методы, которых в ней нет (X509_REVOKED_free
+#      и др.) → RegisterNatives NoSuchMethodError → JNI FatalError → abort прелоада.
+#      Заменяем на НАШ 32-бит apex-payload conscrypt (совпадает с нашими jar).
+for tree in (os.path.join(WORK, "system/lib"), os.path.join(RT, "system/lib")):
+    src_ours = os.path.join(SRC, "apex/com.android.conscrypt/lib/libjavacrypto.so")
+    dst = os.path.join(tree, "libjavacrypto.so")
+    if os.path.isfile(src_ours):
+        shutil.copy2(src_ours, dst)
+        print("conscrypt-native из apex-payload:", dst)
 
 # 1c) app_process32.real в РАНТАЙМ-дереве — тоже наш (лаунчер запускает его!)
 copyfile(os.path.join(SRC, "system/bin/app_process32"),
@@ -168,8 +179,8 @@ with open(mp) as f: lines = f.readlines()
 out = []
 for l in lines:
     if l.startswith("name="): out.append("name=Tango clean donor for tiro (AOSP 32-bit runtime)\n")
-    elif l.startswith("version="): out.append("version=20261223-clean-donor\n")
-    elif l.startswith("versionCode="): out.append("versionCode=102\n")
+    elif l.startswith("version="): out.append("version=20261228-clean-donor\n")
+    elif l.startswith("versionCode="): out.append("versionCode=103\n")
     else: out.append(l)
 with open(mp, "w") as f: f.writelines(out)
 
