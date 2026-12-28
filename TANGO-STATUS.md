@@ -40,3 +40,14 @@ so `RegisterNatives` aborts when registering `SystemProperties` methods.
 - These were not found in the source tree, backups, or published repositories.
 
 Until these are restored, 32-bit emulation remains non-functional.
+
+## 28.12 (вечер-ночь): гость = рабочий 32-битный zygote
+- WALT fix (panic_on_walt_bug=0) — телефон перестал падать в ZTE dump mode; в post-fs-data.sh (персистентно).
+- Conscrypt: донорская libjavacrypto.so заменена на наш apex-payload (RegisterNatives OK).
+- NetworkUtils: 469 apex-namespace search.paths += /system/${LIB} в ld.config (персистентно в post-fs-data.sh).
+- Гость: полный прелоад (18900 классов) → демоны работают → форк-механика триггерится. [cls] FROM-инструментация в libart (показывает вызывающий FindClass).
+- Осталось: forked child exit(1) (форк транслируемого процесса — транслятор), main exit(0) после.
+- Модуль v103: tiro-tango-clean-donor-20261228.zip (все фиксы + instrumented libart).
+- Инструменты: scripts/tango/tools/ (zygote_launcher, abort_catch2, dlext_interposer, dltest, sleeper32 + бинари).
+- Артефакты на /mnt/axion-build/lineage-tiro-23.2/tango-work/: tango210-package/ (Amanieu v2.1.0 — НЕ пушить в гит, EULA), tiro-tango-clean-donor-20261228.zip, tools-env/zygote-env.sh.
+- После чистки телефона: flash v103 zip → adb root → mount --bind /data/local/tmp/tango_translator_v210 (из tango210-package, push заново) → LD_LIBRARY_PATH/env из tools-env → продолжение.
